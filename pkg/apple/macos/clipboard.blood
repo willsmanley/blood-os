@@ -1,0 +1,90 @@
+/// macOS `NSPasteboard` implementation of `os.Clipboard` with `org.nspasteboard.ConcealedType`
+/// for sensitive OTPs and secrets (preventing macOS clipboard history managers from logging secrets).
+namespace os.macos
+
+/// Standard UTF-8 string pasteboard type (`NSPasteboardTypeString`).
+pub const PASTEBOARD_TYPE_STRING: str = "public.utf8-plain-text"
+
+/// De-facto macOS convention (`org.nspasteboard.ConcealedType`) marking sensitive clipboard items.
+pub const PASTEBOARD_TYPE_CONCEALED: str = "org.nspasteboard.ConcealedType"
+
+/// `AppKit` `NSPasteboard` Objective-C bindings.
+pub extern service NsPasteboardObjc {
+    @objc_class("NSPasteboard") fn cls() -> objc.ObjcClass;
+    @objc("generalPasteboard") fn general(cls: objc.ObjcClass) -> Option<objc.Id<objc.AnyObj>>;
+    @objc("stringForType:") fn string_for_type(
+        pb: objc.Id<objc.AnyObj>,
+        pb_type: objc.Id<objc.AnyObj>,
+    ) -> Option<objc.Id<objc.AnyObj>>;
+    @objc("clearContents") fn clear_contents(pb: objc.Id<objc.AnyObj>) -> i64;
+    @objc("setString:forType:") fn set_string_for_type(
+        pb: objc.Id<objc.AnyObj>,
+        text: objc.Id<objc.AnyObj>,
+        pb_type: objc.Id<objc.AnyObj>,
+    ) -> u8;
+}
+
+/// macOS `NSPasteboard` implementation of `os.Clipboard`.
+pub layer ClipboardLive: os.Clipboard needs {
+    NsPasteboardObjc,
+    os.apple.FoundationObjc,
+    objc.AutoreleasePool,
+} {
+    fn get_text() -> Option<str> fails { os.Error } {
+        objc.with_autorelease_pool(|| -> Option<str> {
+            let pb = match NsPasteboardObjc.general(NsPasteboardObjc.cls()) {
+                .Some(p) => move p,
+                .None => fail os.Error.Unavailable { reason: "NSPasteboard.generalPasteboard returned nil" },
+            }
+            defer objc.end_autoreleased(move pb)
+            let ns_type = os.apple.ns_string_from_str(PASTEBOARD_TYPE_STRING)?
+            defer objc.end_autoreleased(move ns_type)
+            match NsPasteboardObjc.string_for_type(pb, ns_type) {
+                .None => .None,
+                .Some(ns) => {
+                    defer objc.end_autoreleased(move ns)
+                    os.apple.str_from_ns_string(ns)?
+                },
+            }
+        })
+    }
+
+    fn set_text(text: str, label: str, sensitive: bool) fails { os.Error } {
+        os.validate_no_nul(label, "clipboard label")?
+        os.validate_no_nul(text, "clipboard text")?
+        objc.with_autorelease_pool(|| -> () {
+            let pb = match NsPasteboardObjc.general(NsPasteboardObjc.cls()) {
+                .Some(p) => move p,
+                .None => fail os.Error.Unavailable { reason: "NSPasteboard.generalPasteboard returned nil" },
+            }
+            defer objc.end_autoreleased(move pb)
+            let _ = NsPasteboardObjc.clear_contents(pb)
+            let ns_text = os.apple.ns_string_from_str(text)?
+            defer objc.end_autoreleased(move ns_text)
+            let ns_type = os.apple.ns_string_from_str(PASTEBOARD_TYPE_STRING)?
+            defer objc.end_autoreleased(move ns_type)
+            let ok = NsPasteboardObjc.set_string_for_type(pb, ns_text, ns_type) != 0u8
+            if ok && sensitive {
+                let ns_concealed = os.apple.ns_string_from_str(PASTEBOARD_TYPE_CONCEALED)?
+                defer objc.end_autoreleased(move ns_concealed)
+                let ns_empty = os.apple.ns_string_from_str("")?
+                defer objc.end_autoreleased(move ns_empty)
+                let _ = NsPasteboardObjc.set_string_for_type(pb, ns_empty, ns_concealed)
+            }
+            if !ok {
+                fail os.Error.Host { code: -1i32, message: "NSPasteboard setString:forType: failed" }
+            }
+        })
+    }
+
+    fn clear() fails { os.Error } {
+        objc.with_autorelease_pool(|| -> () {
+            let pb = match NsPasteboardObjc.general(NsPasteboardObjc.cls()) {
+                .Some(p) => move p,
+                .None => fail os.Error.Unavailable { reason: "NSPasteboard.generalPasteboard returned nil" },
+            }
+            defer objc.end_autoreleased(move pb)
+            let _ = NsPasteboardObjc.clear_contents(pb)
+        })
+    }
+}

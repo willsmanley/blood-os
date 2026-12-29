@@ -1,0 +1,258 @@
+/// Portable OS notification channels, posting/canceling, and tap payloads.
+namespace os
+
+/// Notification channel importance / urgency level.
+@derive(Copy, Eq, Show)
+pub enum Importance {
+    Min,
+    Low,
+    Default,
+    High,
+}
+
+pub fn Importance.to_tag(imp: Importance) -> u8 {
+    match imp {
+        .Min => 0u8,
+        .Low => 1u8,
+        .Default => 2u8,
+        .High => 3u8,
+    }
+}
+
+pub fn Importance.from_tag(tag: u8, offset: u64) -> Importance fails { Error } {
+    if tag == 0u8 {
+        .Min
+    } else if tag == 1u8 {
+        .Low
+    } else if tag == 2u8 {
+        .Default
+    } else if tag == 3u8 {
+        .High
+    } else {
+        fail Error.Decode { offset, detail: "unknown notification importance tag" }
+    }
+}
+
+/// Configuration for a notification channel or category.
+@derive(Eq, Show)
+pub struct NotificationChannel {
+    pub id: str
+    pub name: str
+    pub description: str = ""
+    pub importance: Importance = .Default
+    pub vibration: bool = true
+    pub badge: bool = true
+}
+
+/// Interactive button attached to a notification.
+@derive(Eq, Show)
+pub struct NotificationAction {
+    pub id: str
+    pub title: str
+    pub deep_link: str
+}
+
+/// Typed notification payload for `Notifications.post`.
+@derive(Eq, Show)
+pub struct NotificationRequest {
+    pub id: i32
+    pub tag: str = ""
+    pub channel_id: str
+    pub title: str
+    pub body: str
+    pub deep_link: str = ""
+    pub group_key: str = ""
+    pub ongoing: bool = false
+    pub auto_cancel: bool = true
+    pub actions: Vec<NotificationAction> = []
+}
+
+/// Payload delivered when the user activates a notification or one of its actions.
+@derive(Eq, Show)
+pub struct NotificationTap {
+    pub id: i32
+    pub tag: str
+    pub action_id: str
+    pub deep_link: str
+}
+
+/// Capability service for OS user notifications.
+pub service Notifications {
+    /// Creates or updates a notification channel/category.
+    fn create_channel(channel: NotificationChannel) fails { Error };
+    /// Posts or updates a notification identified by `(request.tag, request.id)`.
+    fn post(request: NotificationRequest) fails { Error };
+    /// Cancels a single posted notification.
+    fn cancel(id: i32, tag: str) fails { Error };
+    /// Cancels every notification posted by this app.
+    fn cancel_all() fails { Error };
+}
+
+// ============================================================================
+// Offline in-memory test layer (`Notifications.Memory` + `NotificationsControl`)
+// ============================================================================
+
+priv struct MemNotifState {
+    channels: Map<str, NotificationChannel>
+    active: Vec<NotificationRequest>
+    taps: Vec<NotificationTap>
+    forced_error: Option<Error>
+}
+
+priv fn empty_mem_notifs() -> MemNotifState {
+    MemNotifState {
+        channels: Map.new<str, NotificationChannel>(),
+        active: Vec.new<NotificationRequest>(),
+        taps: Vec.new<NotificationTap>(),
+        forced_error: .None,
+    }
+}
+
+/// Test inspection and simulation control paired with `Notifications.Memory`.
+pub shareable service NotificationsControl {
+    fn channels() -> Vec<NotificationChannel>;
+    fn active_notifications() -> Vec<NotificationRequest>;
+    fn simulate_tap(tap: NotificationTap);
+    fn take_taps() -> Vec<NotificationTap>;
+    fn set_error(err: Option<Error>);
+    fn reset();
+}
+
+/// Pure in-memory `Notifications` layer for deterministic offline unit tests.
+pub layer Notifications.Memory: Notifications, NotificationsControl {
+    let state: std.sync.Shared<std.sync.Mutex<MemNotifState>> =
+        std.sync.Shared.new_mutex<MemNotifState>(empty_mem_notifs())
+
+    fn create_channel(channel: NotificationChannel) fails { Error } {
+        if channel.id.is_empty() {
+            fail Error.InvalidArgument { detail: "notification channel id cannot be empty" }
+        }
+        if channel.name.is_empty() {
+            fail Error.InvalidArgument { detail: "notification channel name cannot be empty" }
+        }
+        validate_no_nul(channel.id, "notification channel id")?
+        let err_out: Option<Error> = .None
+        std.sync.Shared.with_mutex<MemNotifState, ()>(state, |mut st: MemNotifState| {
+            if st.forced_error is .Some(err) {
+                err_out = .Some(err.clone())
+                return
+            }
+            st.channels.insert(channel.id.clone(), channel.clone())
+        })
+        if err_out is .Some(e) {
+            fail e
+        }
+    }
+
+    fn post(request: NotificationRequest) fails { Error } {
+        if request.channel_id.is_empty() {
+            fail Error.InvalidArgument { detail: "notification channel_id cannot be empty" }
+        }
+        validate_no_nul(request.channel_id, "notification channel_id")?
+        validate_no_nul(request.tag, "notification tag")?
+        let err_out: Option<Error> = .None
+        std.sync.Shared.with_mutex<MemNotifState, ()>(state, |mut st: MemNotifState| {
+            if st.forced_error is .Some(err) {
+                err_out = .Some(err.clone())
+                return
+            }
+            let next: Vec<NotificationRequest> = Vec.with_capacity(st.active.len() + 1u64)
+            for item in st.active {
+                if item.id != request.id || item.tag != request.tag {
+                    next.push(item.clone())
+                }
+            }
+            next.push(request.clone())
+            st.active = next
+        })
+        if err_out is .Some(e) {
+            fail e
+        }
+    }
+
+    fn cancel(id: i32, tag: str) fails { Error } {
+        validate_no_nul(tag, "notification tag")?
+        let err_out: Option<Error> = .None
+        std.sync.Shared.with_mutex<MemNotifState, ()>(state, |mut st: MemNotifState| {
+            if st.forced_error is .Some(err) {
+                err_out = .Some(err.clone())
+                return
+            }
+            let next: Vec<NotificationRequest> = Vec.with_capacity(st.active.len())
+            for item in st.active {
+                if item.id != id || item.tag != tag {
+                    next.push(item.clone())
+                }
+            }
+            st.active = next
+        })
+        if err_out is .Some(e) {
+            fail e
+        }
+    }
+
+    fn cancel_all() fails { Error } {
+        let err_out: Option<Error> = .None
+        std.sync.Shared.with_mutex<MemNotifState, ()>(state, |mut st: MemNotifState| {
+            if st.forced_error is .Some(err) {
+                err_out = .Some(err.clone())
+                return
+            }
+            st.active.clear()
+        })
+        if err_out is .Some(e) {
+            fail e
+        }
+    }
+
+    fn channels() -> Vec<NotificationChannel> {
+        let out: Vec<NotificationChannel> = Vec.new<NotificationChannel>()
+        std.sync.Shared.with_mutex<MemNotifState, ()>(state, |mut st: MemNotifState| {
+            for k in st.channels.keys_view() {
+                if st.channels.lookup(k) is .Some(ch) {
+                    out.push(ch)
+                }
+            }
+        })
+        out
+    }
+
+    fn active_notifications() -> Vec<NotificationRequest> {
+        let out: Vec<NotificationRequest> = Vec.new<NotificationRequest>()
+        std.sync.Shared.with_mutex<MemNotifState, ()>(state, |mut st: MemNotifState| {
+            for item in st.active {
+                out.push(item.clone())
+            }
+        })
+        out
+    }
+
+    fn simulate_tap(tap: NotificationTap) {
+        std.sync.Shared.with_mutex<MemNotifState, ()>(state, |mut st: MemNotifState| {
+            st.taps.push(tap.clone())
+        })
+    }
+
+    fn take_taps() -> Vec<NotificationTap> {
+        let out: Vec<NotificationTap> = Vec.new<NotificationTap>()
+        std.sync.Shared.with_mutex<MemNotifState, ()>(state, |mut st: MemNotifState| {
+            for tap in st.taps {
+                out.push(tap.clone())
+            }
+            st.taps.clear()
+        })
+        out
+    }
+
+    fn set_error(err: Option<Error>) {
+        std.sync.Shared.with_mutex<MemNotifState, ()>(state, |mut st: MemNotifState| {
+            st.forced_error = err.clone()
+        })
+    }
+
+    fn reset() {
+        std.sync.Shared.with_mutex<MemNotifState, ()>(state, |mut st: MemNotifState| {
+            st = empty_mem_notifs()
+        })
+    }
+}

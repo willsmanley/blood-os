@@ -1,0 +1,172 @@
+/// Shared Foundation Objective-C bindings (`NSString`, `NSData`, `NSURL`, `NSMutableDictionary`,
+/// `NSMutableArray`, `NSNumber`) and Apple status/error mapping helpers built over `pkg/objc`.
+namespace os.apple
+
+/// Core Foundation / Security `OSStatus` constants.
+pub const ERR_SEC_SUCCESS: i32 = 0i32
+pub const ERR_SEC_UNIMPLEMENTED: i32 = -4i32
+pub const ERR_SEC_PARAM: i32 = -50i32
+pub const ERR_SEC_USER_CANCELED: i32 = -128i32
+pub const ERR_SEC_AUTH_FAILED: i32 = -25293i32
+pub const ERR_SEC_DUPLICATE_ITEM: i32 = -25299i32
+pub const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300i32
+pub const ERR_SEC_INTERACTION_NOT_ALLOWED: i32 = -25308i32
+
+/// `LocalAuthentication` `LAPolicy` integer constants.
+pub const LA_POLICY_BIOMETRICS: i64 = 1i64
+pub const LA_POLICY_DEVICE_OWNER_AUTH: i64 = 2i64
+
+/// `LocalAuthentication` `LAError` integer codes.
+pub const LA_ERROR_AUTH_FAILED: i64 = -1i64
+pub const LA_ERROR_USER_CANCEL: i64 = -2i64
+pub const LA_ERROR_USER_FALLBACK: i64 = -3i64
+pub const LA_ERROR_SYSTEM_CANCEL: i64 = -4i64
+pub const LA_ERROR_PASSCODE_NOT_SET: i64 = -5i64
+pub const LA_ERROR_BIOMETRY_NOT_AVAILABLE: i64 = -6i64
+pub const LA_ERROR_BIOMETRY_NOT_ENROLLED: i64 = -7i64
+pub const LA_ERROR_BIOMETRY_LOCKOUT: i64 = -8i64
+pub const LA_ERROR_APP_CANCEL: i64 = -9i64
+
+/// `Contacts` `CNAuthorizationStatus` raw values.
+pub const CN_AUTH_NOT_DETERMINED: i64 = 0i64
+pub const CN_AUTH_RESTRICTED: i64 = 1i64
+pub const CN_AUTH_DENIED: i64 = 2i64
+pub const CN_AUTH_AUTHORIZED: i64 = 3i64
+pub const CN_AUTH_LIMITED: i64 = 4i64
+
+/// `CoreLocation` `CLAuthorizationStatus` raw values.
+pub const CL_AUTH_NOT_DETERMINED: i32 = 0i32
+pub const CL_AUTH_RESTRICTED: i32 = 1i32
+pub const CL_AUTH_DENIED: i32 = 2i32
+pub const CL_AUTH_AUTHORIZED_ALWAYS: i32 = 3i32
+pub const CL_AUTH_AUTHORIZED_WHEN_IN_USE: i32 = 4i32
+
+/// Foundation `NSString`, `NSData`, `NSURL`, `NSMutableDictionary`, `NSMutableArray`, `NSNumber`.
+pub extern service FoundationObjc {
+    @objc_class("NSString") fn ns_string_cls() -> objc.ObjcClass;
+    @objc("stringWithUTF8String:") fn ns_string_from_utf8(cls: objc.ObjcClass, s: std.ffi.CStr) -> Option<objc.Id<objc.AnyObj>>;
+    @objc("UTF8String") fn ns_string_utf8(s: objc.Id<objc.AnyObj>) -> Option<std.ffi.CStr>;
+
+    @objc_class("NSData") fn ns_data_cls() -> objc.ObjcClass;
+    @objc("dataWithBytes:length:") fn ns_data_from_bytes(cls: objc.ObjcClass, @ptr bytes: [u8], len: u64) -> Option<objc.Id<objc.AnyObj>>;
+    @objc("length") fn ns_data_len(d: objc.Id<objc.AnyObj>) -> u64;
+
+    @objc_class("NSURL") fn ns_url_cls() -> objc.ObjcClass;
+    @objc("URLWithString:") fn ns_url_from_string(cls: objc.ObjcClass, s: objc.Id<objc.AnyObj>) -> Option<objc.Id<objc.AnyObj>>;
+
+    @objc_class("NSMutableDictionary") fn ns_mut_dict_cls() -> objc.ObjcClass;
+    @objc("dictionary") fn ns_mut_dict_new(cls: objc.ObjcClass) -> Option<objc.Id<objc.AnyObj>>;
+    @objc("setObject:forKey:") fn ns_mut_dict_set(dict: objc.Id<objc.AnyObj>, val: objc.Id<objc.AnyObj>, key: objc.Id<objc.AnyObj>);
+
+    @objc_class("NSMutableArray") fn ns_mut_array_cls() -> objc.ObjcClass;
+    @objc("array") fn ns_mut_array_new(cls: objc.ObjcClass) -> Option<objc.Id<objc.AnyObj>>;
+    @objc("addObject:") fn ns_mut_array_add(arr: objc.Id<objc.AnyObj>, obj: objc.Id<objc.AnyObj>);
+    @objc("count") fn ns_array_count(arr: objc.Id<objc.AnyObj>) -> u64;
+    @objc("objectAtIndex:") fn ns_array_at(arr: objc.Id<objc.AnyObj>, idx: u64) -> Option<objc.Id<objc.AnyObj>>;
+
+    @objc_class("NSNumber") fn ns_number_cls() -> objc.ObjcClass;
+    @objc("numberWithBool:") fn ns_number_bool(cls: objc.ObjcClass, value: u8) -> Option<objc.Id<objc.AnyObj>>;
+}
+
+/// Creates an autoreleased `NSString` from a Blood `str` (rejecting embedded NUL bytes).
+pub fn ns_string_from_str(text: str) -> objc.Id<objc.AnyObj> needs { FoundationObjc } fails { os.Error } {
+    os.validate_no_nul(text, "NSString")?
+    provide { std.mem.Arena } {
+        let cs = try {
+            std.ffi.CStr.from_str(text)?
+        } catch {
+            std.Malformed { .. } => fail os.Error.InvalidArgument { detail: "string contains embedded NUL" },
+        }
+        match FoundationObjc.ns_string_from_utf8(FoundationObjc.ns_string_cls(), cs) {
+            .Some(id) => move id,
+            .None => fail os.Error.Host { code: -1i32, message: "NSString stringWithUTF8String: returned nil" },
+        }
+    }
+}
+
+/// Copies a borrowed `NSString` into an owned Blood `str`.
+pub fn str_from_ns_string(ns: objc.Id<objc.AnyObj>) -> Option<str> needs { FoundationObjc } fails { os.Error } {
+    match FoundationObjc.ns_string_utf8(ns) {
+        .None => .None,
+        .Some(cs) => {
+            let text = try {
+                cs.to_str()?
+            } catch {
+                std.Malformed { at } => fail os.Error.Decode {
+                    offset: at,
+                    detail: "NSString UTF8String is not valid UTF-8",
+                },
+            }
+            .Some(text)
+        },
+    }
+}
+
+/// Maps Apple Security `OSStatus` codes into portable `os.Error`.
+pub fn osstatus_to_error(status: i32) -> os.Error {
+    if status == ERR_SEC_USER_CANCELED {
+        .Cancelled
+    } else if status == ERR_SEC_AUTH_FAILED || status == ERR_SEC_INTERACTION_NOT_ALLOWED {
+        .AuthFailed { reason: "Apple Keychain authentication or interaction required" }
+    } else if status == ERR_SEC_PARAM {
+        .InvalidArgument { detail: "Apple Keychain rejected invalid parameter" }
+    } else if status == ERR_SEC_UNIMPLEMENTED {
+        .Unavailable { reason: "Apple Keychain operation unimplemented" }
+    } else {
+        .Host { code: status, message: "Apple Security OSStatus $status" }
+    }
+}
+
+/// Maps Apple `LocalAuthentication` `LAError` codes into portable `os.BiometricAvailability`.
+pub fn la_error_to_availability(code: i64) -> os.BiometricAvailability {
+    if code == LA_ERROR_BIOMETRY_NOT_AVAILABLE {
+        .NoHardware
+    } else if code == LA_ERROR_BIOMETRY_NOT_ENROLLED || code == LA_ERROR_PASSCODE_NOT_SET {
+        .NoneEnrolled
+    } else if code == LA_ERROR_BIOMETRY_LOCKOUT {
+        .HardwareUnavailable
+    } else {
+        .Unsupported
+    }
+}
+
+/// Maps Apple `LocalAuthentication` `LAError` codes into portable `os.BiometricResult`.
+pub fn la_error_to_result(code: i64) -> os.BiometricResult {
+    if code == LA_ERROR_USER_CANCEL || code == LA_ERROR_SYSTEM_CANCEL || code == LA_ERROR_APP_CANCEL {
+        .Cancelled
+    } else if code == LA_ERROR_BIOMETRY_LOCKOUT {
+        .Lockout
+    } else if code == LA_ERROR_AUTH_FAILED {
+        .Failed { reason: "biometric authentication did not match" }
+    } else if code == LA_ERROR_USER_FALLBACK {
+        .Failed { reason: "user requested fallback credential" }
+    } else {
+        .Failed { reason: "LocalAuthentication error $code" }
+    }
+}
+
+/// Maps `CLAuthorizationStatus` into portable `os.LocationPermissionState`.
+pub fn cl_auth_to_permission(status: i32, full_accuracy: bool) -> os.LocationPermissionState {
+    if status == CL_AUTH_AUTHORIZED_ALWAYS || status == CL_AUTH_AUTHORIZED_WHEN_IN_USE {
+        if full_accuracy {
+            .GrantedFine
+        } else {
+            .GrantedCoarse
+        }
+    } else if status == CL_AUTH_RESTRICTED {
+        .Restricted
+    } else {
+        .Denied
+    }
+}
+
+/// Maps `CNAuthorizationStatus` into portable `os.PermissionStatus`.
+pub fn cn_auth_to_permission(status: i64) -> os.PermissionStatus {
+    if status == CN_AUTH_AUTHORIZED || status == CN_AUTH_LIMITED {
+        .Granted
+    } else if status == CN_AUTH_RESTRICTED {
+        .PermanentlyDenied
+    } else {
+        .Denied
+    }
+}

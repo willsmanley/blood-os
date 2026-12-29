@@ -1,0 +1,28 @@
+/// Portable asynchronous OS host events and full in-memory test bundle (`os.Memory`).
+namespace os
+
+/// Typed asynchronous event delivered by a platform host bridge.
+@derive(Eq, Show)
+pub enum HostEvent {
+    NotificationTap { tap: NotificationTap },
+    PermissionResult { batch: PermissionBatch },
+    PhotoPicked { photo: Option<PickedPhoto> },
+    FilePicked { file: Option<PickedFile> },
+    CallStateChanged { call: CallInfo },
+    CallAudioChanged { audio: CallAudioState },
+    CallRemoved { call_id: str },
+}
+
+/// Full offline test bundle providing pure in-memory implementations and `*Control` services
+/// for all 9 OS surfaces with zero FFI.
+pub bundle Memory = {
+    Keystore.Memory,
+    Clipboard.Memory,
+    Notifications.Memory,
+    System.Memory,
+    Biometrics.Memory,
+    Contacts.Memory,
+    Audio.Memory,
+    Location.Memory,
+    Telecom.Memory,
+}

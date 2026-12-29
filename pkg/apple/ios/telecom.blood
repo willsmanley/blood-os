@@ -1,0 +1,186 @@
+/// iOS `CallKit` (`CXCallObserver`, `CXCallController`) implementation of `os.Telecom`.
+namespace os.ios
+
+/// `CallKit.framework` Objective-C bindings.
+pub extern service CallKitObjc {
+    @objc_class("CXCallObserver") fn observer_cls() -> objc.ObjcClass;
+    @objc("new") fn observer_new(cls: objc.ObjcClass) -> objc.Retained<objc.AnyObj>;
+    @objc("calls") fn observer_calls(obs: objc.Id<objc.AnyObj>) -> Option<objc.Id<objc.AnyObj>>;
+
+    @objc("UUID") fn call_uuid(call: objc.Id<objc.AnyObj>) -> Option<objc.Id<objc.AnyObj>>;
+    @objc("UUIDString") fn uuid_string(uuid: objc.Id<objc.AnyObj>) -> Option<objc.Id<objc.AnyObj>>;
+    @objc("isOutgoing") fn call_is_outgoing(call: objc.Id<objc.AnyObj>) -> u8;
+    @objc("isOnHold") fn call_is_on_hold(call: objc.Id<objc.AnyObj>) -> u8;
+    @objc("hasConnected") fn call_has_connected(call: objc.Id<objc.AnyObj>) -> u8;
+    @objc("hasEnded") fn call_has_ended(call: objc.Id<objc.AnyObj>) -> u8;
+}
+
+/// Snapshot of `CXCall` boolean lifecycle flags.
+@derive(Copy, Eq, Show)
+pub struct CallKitFlags {
+    pub outgoing: bool = false
+    pub on_hold: bool = false
+    pub has_connected: bool = false
+    pub has_ended: bool = false
+}
+
+/// Derives portable `os.CallState` from `CXCall` boolean lifecycle flags.
+pub fn callkit_flags_to_state(flags: CallKitFlags) -> os.CallState {
+    if flags.has_ended {
+        .Disconnected
+    } else if flags.on_hold {
+        .Holding
+    } else if flags.has_connected {
+        .Active
+    } else if flags.outgoing {
+        .Dialing
+    } else {
+        .Ringing
+    }
+}
+
+/// Derives portable `os.CallDirection` from `CXCall.isOutgoing`.
+pub fn callkit_direction(outgoing: bool) -> os.CallDirection {
+    if outgoing { .Outgoing } else { .Incoming }
+}
+
+/// iOS `CallKit` implementation of `os.Telecom`.
+pub layer TelecomLive: os.Telecom needs {
+    CallKitObjc,
+    AvAudioSessionObjc,
+    os.apple.FoundationObjc,
+    objc.AutoreleasePool,
+    objc.ObjcArc,
+} {
+    fn active_calls() -> Vec<os.CallInfo> fails { os.Error } {
+        objc.with_autorelease_pool(|| -> Vec<os.CallInfo> {
+            let obs = CallKitObjc.observer_new(CallKitObjc.observer_cls())
+            defer objc.release(move obs)
+            let calls_opt = objc.with_id(obs, |oid| { CallKitObjc.observer_calls(oid) })
+            let out: Vec<os.CallInfo> = Vec.new<os.CallInfo>()
+            if move calls_opt is .Some(arr) {
+                defer objc.end_autoreleased(move arr)
+                let n = os.apple.FoundationObjc.ns_array_count(arr)
+                for i in 0u64..n {
+                    if os.apple.FoundationObjc.ns_array_at(arr, i) is .Some(call) {
+                        defer objc.end_autoreleased(move call)
+                        let call_id = match CallKitObjc.call_uuid(call) {
+                            .Some(uuid) => {
+                                defer objc.end_autoreleased(move uuid)
+                                match CallKitObjc.uuid_string(uuid) {
+                                    .Some(ns) => {
+                                        defer objc.end_autoreleased(move ns)
+                                        os.apple.str_from_ns_string(ns)? ?? ""
+                                    },
+                                    .None => "",
+                                }
+                            },
+                            .None => "",
+                        }
+                        let flags = CallKitFlags {
+                            outgoing: CallKitObjc.call_is_outgoing(call) != 0u8,
+                            on_hold: CallKitObjc.call_is_on_hold(call) != 0u8,
+                            has_connected: CallKitObjc.call_has_connected(call) != 0u8,
+                            has_ended: CallKitObjc.call_has_ended(call) != 0u8,
+                        }
+
+                        out.push(os.CallInfo {
+                            call_id,
+                            handle: "",
+                            caller_display_name: "",
+                            state: callkit_flags_to_state(flags),
+                            direction: callkit_direction(flags.outgoing),
+                            connect_time_ms: 0i64,
+                            is_conference: false,
+                            capabilities: os.CallCapabilities { can_hold: true, can_mute: true },
+                        })
+                    }
+                }
+            }
+            out
+        })
+    }
+
+    fn send_command(call_id: str, command: os.CallCommand) fails { os.Error } {
+        if call_id.is_empty() {
+            fail os.Error.InvalidArgument { detail: "call_id cannot be empty" }
+        }
+        os.validate_no_nul(call_id, "call_id")?
+        if command is .PlayDtmf { tone } {
+            os.validate_dtmf_tone(tone)?
+        }
+        fail os.Error.Unavailable {
+            reason: "submitting CXTransaction actions requires an active CXProvider session under Xcode iOS SDK",
+        }
+    }
+
+    fn set_muted(_muted: bool) fails { os.Error } {
+        fail os.Error.Unavailable {
+            reason: "CallKit mute requires CXSetMutedCallAction on a live CXProvider call UUID",
+        }
+    }
+
+    fn set_audio_route(route: os.AudioRoute) fails { os.Error } {
+        if route.to_mask() == 0u32 {
+            fail os.Error.InvalidArgument { detail: "cannot switch to Unknown audio route" }
+        }
+        objc.with_autorelease_pool(|| -> () {
+            let sess = match AvAudioSessionObjc.shared(AvAudioSessionObjc.cls()) {
+                .Some(s) => move s,
+                .None => fail os.Error.Unavailable { reason: "AVAudioSession.sharedInstance returned nil" },
+            }
+            defer objc.end_autoreleased(move sess)
+            let port_override = match route {
+                .Speaker => AV_AUDIO_OVERRIDE_SPEAKER,
+                .Earpiece | .WiredHeadset | .Bluetooth | .Streaming | .Unknown => AV_AUDIO_OVERRIDE_NONE,
+            }
+            let ok = AvAudioSessionObjc.override_port(sess, port_override, .None) != 0u8
+            if !ok {
+                fail os.Error.Host { code: -1i32, message: "AVAudioSession overrideOutputAudioPort: failed" }
+            }
+        })
+    }
+
+    fn audio_state() -> os.CallAudioState fails { os.Error } {
+        objc.with_autorelease_pool(|| -> os.CallAudioState {
+            let active_route = match AvAudioSessionObjc.shared(AvAudioSessionObjc.cls()) {
+                .None => os.AudioRoute.Unknown,
+                .Some(sess) => {
+                    defer objc.end_autoreleased(move sess)
+                    let route_out = os.AudioRoute.Unknown
+                    if AvAudioSessionObjc.current_route(sess) is .Some(route) {
+                        defer objc.end_autoreleased(move route)
+                        if AvAudioSessionObjc.route_outputs(route) is .Some(outs) {
+                            defer objc.end_autoreleased(move outs)
+                            if os.apple.FoundationObjc.ns_array_count(outs) > 0u64 {
+                                if os.apple.FoundationObjc.ns_array_at(outs, 0u64) is .Some(desc) {
+                                    defer objc.end_autoreleased(move desc)
+                                    if AvAudioSessionObjc.port_type(desc) is .Some(ns) {
+                                        defer objc.end_autoreleased(move ns)
+                                        if os.apple.str_from_ns_string(ns)? is .Some(pt) {
+                                            route_out = av_port_to_route(pt)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    route_out
+                },
+            }
+            os.CallAudioState {
+                muted: false,
+                active_route,
+                supported_routes_mask: os.AUDIO_ROUTE_DEFAULT_MASK,
+            }
+        })
+    }
+
+    fn is_default_dialer() -> bool fails { os.Error } {
+        false
+    }
+
+    fn request_default_dialer() -> bool fails { os.Error } {
+        fail os.Error.Unavailable { reason: "iOS uses CallKit instead of a default dialer role" }
+    }
+}

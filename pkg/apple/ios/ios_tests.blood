@@ -1,0 +1,40 @@
+/// Offline unit tests for `os.ios` (runnable on Linux host without an Apple Xcode SDK).
+namespace os.ios.tests
+
+test "iOS AVAudioSession port-type and route mappings" {
+    assert os.ios.av_port_to_device_kind("Receiver") == .BuiltInEarpiece
+    assert os.ios.av_port_to_device_kind("Speaker") == .BuiltInSpeaker
+    assert os.ios.av_port_to_device_kind("Headphones") == .WiredHeadphones
+    assert os.ios.av_port_to_device_kind("BluetoothHFP") == .BluetoothSco
+    assert os.ios.av_port_to_device_kind("BluetoothA2DP") == .BluetoothA2dp
+    assert os.ios.av_port_to_device_kind("BluetoothLE") == .BluetoothLe
+    assert os.ios.av_port_to_device_kind("USBAudio") == .UsbAudio
+    assert os.ios.av_port_to_device_kind("HDMI") == .Hdmi
+    assert os.ios.av_port_to_device_kind("Other") == .Unknown
+
+    assert os.ios.av_port_to_route("Receiver") == .Earpiece
+    assert os.ios.av_port_to_route("Speaker") == .Speaker
+    assert os.ios.av_port_to_route("BluetoothHFP") == .Bluetooth
+    assert os.ios.av_port_to_route("Headphones") == .WiredHeadset
+}
+
+test "iOS CallKit CXCall flags map cleanly to os.CallState and os.CallDirection" {
+    assert os.ios.callkit_flags_to_state(os.ios.CallKitFlags {}) == .Ringing
+    assert os.ios.callkit_flags_to_state(os.ios.CallKitFlags { outgoing: true }) == .Dialing
+    assert os.ios.callkit_flags_to_state(os.ios.CallKitFlags { outgoing: true, has_connected: true }) == .Active
+    assert os.ios.callkit_flags_to_state(os.ios.CallKitFlags { outgoing: true, on_hold: true, has_connected: true }) == .Holding
+    assert os.ios.callkit_flags_to_state(os.ios.CallKitFlags { has_connected: true, has_ended: true }) == .Disconnected
+
+    assert os.ios.callkit_direction(true) == .Outgoing
+    assert os.ios.callkit_direction(false) == .Incoming
+}
+
+test "iOS UIKit haptic style mapping, pasteboard option constant, and ABI version" {
+    assert os.ios.PASTEBOARD_OPTION_LOCAL_ONLY == "UIPasteboardOptionLocalOnly"
+    assert os.ios.AV_AUDIO_OVERRIDE_SPEAKER == 0x7370_6b72u64
+    assert os.ios.haptic_style_code(.Click) == os.ios.UI_IMPACT_LIGHT
+    assert os.ios.haptic_style_code(.DoubleClick) == os.ios.UI_IMPACT_MEDIUM
+    assert os.ios.haptic_style_code(.HeavyClick) == os.ios.UI_IMPACT_HEAVY
+    assert os.ios.haptic_style_code(.Confirm) != os.ios.haptic_style_code(.Reject)
+    assert os.ios.abi_version() == os.ios.IOS_ABI_VERSION
+}

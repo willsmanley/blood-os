@@ -1,0 +1,47 @@
+/// Linux Wayland (`wl-copy`/`wl-paste`) and X11 (`xclip`/`xsel`) implementation of `os.Clipboard`.
+namespace os.linux
+
+pub const OP_CLIPBOARD_GET: u32 = 0x0201u32
+pub const OP_CLIPBOARD_SET: u32 = 0x0202u32
+pub const OP_CLIPBOARD_CLEAR: u32 = 0x0203u32
+
+pub fn encode_clipboard_set_req(text: str, label: str, sensitive: bool) -> Vec<u8> fails { os.Error } {
+    os.validate_no_nul(label, "clipboard label")?
+    let w = os.WireWriter.with_capacity(text.len() + label.len() + 9u64)
+    w.push_str(text)?
+    w.push_str(label)?
+    w.push_bool(sensitive)
+    w.into_vec()
+}
+
+pub fn decode_clipboard_get_resp(data: [u8]) -> Option<str> fails { os.Error } {
+    let r = os.WireReader.new(data)
+    let out = r.read_opt_str()?
+    r.finish()?
+    out
+}
+
+/// Linux `os.Clipboard` layer backed by Wayland or X11 clipboard utilities.
+pub layer ClipboardLive: os.Clipboard needs { Bridge } {
+    fn get_text() -> Option<str> fails { os.Error } {
+        let empty: [u8; 0] = []
+        let resp = Bridge.call(OP_CLIPBOARD_GET, empty)?
+        decode_clipboard_get_resp(resp.view_of())?
+    }
+
+    fn set_text(text: str, label: str, sensitive: bool) fails { os.Error } {
+        let req = encode_clipboard_set_req(text, label, sensitive)?
+        let resp = Bridge.call(OP_CLIPBOARD_SET, req.view_of())?
+        if resp.len() != 0u64 {
+            fail os.Error.Decode { offset: 0u64, detail: "unexpected payload on clipboard set" }
+        }
+    }
+
+    fn clear() fails { os.Error } {
+        let empty: [u8; 0] = []
+        let resp = Bridge.call(OP_CLIPBOARD_CLEAR, empty)?
+        if resp.len() != 0u64 {
+            fail os.Error.Decode { offset: 0u64, detail: "unexpected payload on clipboard clear" }
+        }
+    }
+}

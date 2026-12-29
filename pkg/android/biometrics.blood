@@ -1,0 +1,82 @@
+/// Android BiometricPrompt wire codecs and `BiometricsLive` implementation of `os.Biometrics`.
+namespace os.android
+
+pub const OP_BIO_AVAILABILITY: u32 = 0x0701u32
+pub const OP_BIO_AUTHENTICATE: u32 = 0x0702u32
+
+pub fn encode_biometric_availability_req(allow_device_credential: bool) -> Vec<u8> {
+    os.encode_bool_resp(allow_device_credential)
+}
+
+pub fn decode_biometric_availability_resp(data: [u8]) -> os.BiometricAvailability fails { os.Error } {
+    let r = os.WireReader.new(data)
+    let off = r.pos()
+    let avail = os.BiometricAvailability.from_tag(r.read_u8()?, off)?
+    r.finish()?
+    avail
+}
+
+pub fn encode_biometric_prompt_req(req: os.BiometricPromptRequest) -> Vec<u8> fails { os.Error } {
+    if req.title.is_empty() {
+        fail os.Error.InvalidArgument { detail: "biometric prompt title cannot be empty" }
+    }
+    os.validate_no_nul(req.title, "biometric prompt title")?
+    os.validate_no_nul(req.negative_button_text, "biometric negative_button_text")?
+    let w = os.WireWriter.with_capacity(
+        req.title.len() + req.subtitle.len() + req.description.len() + req.negative_button_text.len() + 24u64
+    )
+    w.push_str(req.title)?
+    w.push_str(req.subtitle)?
+    w.push_str(req.description)?
+    w.push_str(req.negative_button_text)?
+    w.push_bool(req.allow_device_credential)
+    w.into_vec()
+}
+
+pub fn encode_biometric_result(res: os.BiometricResult) -> Vec<u8> fails { os.Error } {
+    let w = os.WireWriter.with_capacity(16u64)
+    match res {
+        .Authenticated => w.push_u8(0u8),
+        .Cancelled => w.push_u8(1u8),
+        .Lockout => w.push_u8(2u8),
+        .Failed { reason } => {
+            w.push_u8(3u8)
+            w.push_str(reason)?
+        },
+    }
+    w.into_vec()
+}
+
+pub fn decode_biometric_result(data: [u8]) -> os.BiometricResult fails { os.Error } {
+    let r = os.WireReader.new(data)
+    let off = r.pos()
+    let tag = r.read_u8()?
+    let out = if tag == 0u8 {
+        os.BiometricResult.Authenticated
+    } else if tag == 1u8 {
+        os.BiometricResult.Cancelled
+    } else if tag == 2u8 {
+        os.BiometricResult.Lockout
+    } else if tag == 3u8 {
+        os.BiometricResult.Failed { reason: r.read_str()? }
+    } else {
+        fail os.Error.Decode { offset: off, detail: "unknown biometric result tag" }
+    }
+    r.finish()?
+    out
+}
+
+/// Production `os.Biometrics` layer backed by `Bridge` (`AndroidBiometrics.java`).
+pub layer BiometricsLive: os.Biometrics needs { Bridge } {
+    fn availability(allow_device_credential: bool) -> os.BiometricAvailability fails { os.Error } {
+        let req = encode_biometric_availability_req(allow_device_credential)
+        let resp = Bridge.call(OP_BIO_AVAILABILITY, req.view_of())?
+        decode_biometric_availability_resp(resp.view_of())?
+    }
+
+    fn authenticate(request: os.BiometricPromptRequest) -> os.BiometricResult fails { os.Error } {
+        let req = encode_biometric_prompt_req(request)?
+        let resp = Bridge.call(OP_BIO_AUTHENTICATE, req.view_of())?
+        decode_biometric_result(resp.view_of())?
+    }
+}

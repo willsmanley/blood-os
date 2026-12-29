@@ -1,0 +1,200 @@
+/// macOS `AppKit` system interactions (`NSHapticFeedbackManager`, `NSWorkspace.openURL:`,
+/// and `NSOpenPanel` file/photo selection).
+namespace os.macos
+
+/// `NSHapticFeedbackPattern` constants.
+pub const NS_HAPTIC_GENERIC: i64 = 0i64
+pub const NS_HAPTIC_ALIGNMENT: i64 = 1i64
+pub const NS_HAPTIC_LEVEL_CHANGE: i64 = 2i64
+
+/// `NSHapticFeedbackPerformanceTimeNow` constant (`1`).
+pub const NS_HAPTIC_TIME_NOW: u64 = 1u64
+
+/// `NSModalResponseOK` constant (`1`).
+pub const NS_MODAL_RESPONSE_OK: i64 = 1i64
+
+/// `AppKit` haptic, workspace URL, and open panel Objective-C bindings.
+pub extern service AppKitSystemObjc {
+    @objc_class("NSHapticFeedbackManager") fn haptic_cls() -> objc.ObjcClass;
+    @objc("defaultPerformer") fn haptic_performer(cls: objc.ObjcClass) -> Option<objc.Id<objc.AnyObj>>;
+    @objc("performFeedbackPattern:performanceTime:") fn haptic_perform(
+        performer: objc.Id<objc.AnyObj>,
+        pattern: i64,
+        perf_time: u64,
+    );
+
+    @objc_class("NSWorkspace") fn workspace_cls() -> objc.ObjcClass;
+    @objc("sharedWorkspace") fn shared_workspace(cls: objc.ObjcClass) -> Option<objc.Id<objc.AnyObj>>;
+    @objc("openURL:") fn workspace_open_url(ws: objc.Id<objc.AnyObj>, url: objc.Id<objc.AnyObj>) -> u8;
+
+    @objc_class("NSOpenPanel") fn open_panel_cls() -> objc.ObjcClass;
+    @objc("openPanel") fn open_panel_new(cls: objc.ObjcClass) -> Option<objc.Id<objc.AnyObj>>;
+    @objc("setCanChooseFiles:") fn panel_set_choose_files(panel: objc.Id<objc.AnyObj>, v: u8);
+    @objc("setCanChooseDirectories:") fn panel_set_choose_dirs(panel: objc.Id<objc.AnyObj>, v: u8);
+    @objc("setAllowsMultipleSelection:") fn panel_set_multi(panel: objc.Id<objc.AnyObj>, v: u8);
+    @objc("setTitle:") fn panel_set_title(panel: objc.Id<objc.AnyObj>, title: objc.Id<objc.AnyObj>);
+    @objc("runModal") fn panel_run_modal(panel: objc.Id<objc.AnyObj>) -> i64;
+    @objc("URL") fn panel_url(panel: objc.Id<objc.AnyObj>) -> Option<objc.Id<objc.AnyObj>>;
+    @objc("absoluteString") fn url_absolute_string(url: objc.Id<objc.AnyObj>) -> Option<objc.Id<objc.AnyObj>>;
+    @objc("lastPathComponent") fn url_last_component(url: objc.Id<objc.AnyObj>) -> Option<objc.Id<objc.AnyObj>>;
+}
+
+/// Maps `os.HapticEffect` to `NSHapticFeedbackPattern`.
+pub fn macos_haptic_pattern(effect: os.HapticEffect) -> i64 {
+    match effect {
+        .Click | .Tick => NS_HAPTIC_ALIGNMENT,
+        .DoubleClick | .Confirm => NS_HAPTIC_LEVEL_CHANGE,
+        .HeavyClick | .Reject | .LongPress => NS_HAPTIC_GENERIC,
+    }
+}
+
+priv fn read_opt_ns_string(move opt: Option<objc.Id<objc.AnyObj>>) -> str needs {
+    os.apple.FoundationObjc,
+    objc.AutoreleasePool,
+} fails { os.Error } {
+    match move opt {
+        .None => "",
+        .Some(ns) => {
+            defer objc.end_autoreleased(move ns)
+            os.apple.str_from_ns_string(ns)? ?? ""
+        },
+    }
+}
+
+/// macOS `AppKit` implementation of `os.System`.
+pub layer SystemLive: os.System needs {
+    AppKitSystemObjc,
+    os.apple.FoundationObjc,
+    objc.AutoreleasePool,
+} {
+    fn haptic(effect: os.HapticEffect) fails { os.Error } {
+        objc.with_autorelease_pool(|| {
+            if AppKitSystemObjc.haptic_performer(AppKitSystemObjc.haptic_cls()) is .Some(perf) {
+                defer objc.end_autoreleased(move perf)
+                AppKitSystemObjc.haptic_perform(perf, macos_haptic_pattern(effect), NS_HAPTIC_TIME_NOW)
+            }
+        })
+    }
+
+    fn share(payload: os.SharePayload) fails { os.Error } {
+        if payload.text.is_empty() {
+            fail os.Error.InvalidArgument { detail: "share payload text cannot be empty" }
+        }
+        fail os.Error.Unavailable {
+            reason: "presenting NSSharingServicePicker requires an anchor NSView under macOS AppKit",
+        }
+    }
+
+    fn open_url(url: str) fails { os.Error } {
+        os.validate_open_url(url)?
+        objc.with_autorelease_pool(|| -> () {
+            let ws = match AppKitSystemObjc.shared_workspace(AppKitSystemObjc.workspace_cls()) {
+                .Some(w) => move w,
+                .None => fail os.Error.Unavailable { reason: "NSWorkspace.sharedWorkspace returned nil" },
+            }
+            defer objc.end_autoreleased(move ws)
+            let ns_str = os.apple.ns_string_from_str(url)?
+            defer objc.end_autoreleased(move ns_str)
+            let ns_url = match os.apple.FoundationObjc.ns_url_from_string(
+                os.apple.FoundationObjc.ns_url_cls(),
+                ns_str,
+            ) {
+                .Some(u) => move u,
+                .None => fail os.Error.InvalidArgument { detail: "NSURL rejected URL" },
+            }
+            defer objc.end_autoreleased(move ns_url)
+            let ok = AppKitSystemObjc.workspace_open_url(ws, ns_url) != 0u8
+            if !ok {
+                fail os.Error.Host { code: -1i32, message: "NSWorkspace openURL: returned false" }
+            }
+        })
+    }
+
+    fn pick_photo(_options: os.PhotoPickOptions) -> Option<os.PickedPhoto> fails { os.Error } {
+        objc.with_autorelease_pool(|| -> Option<os.PickedPhoto> {
+            let panel = match AppKitSystemObjc.open_panel_new(AppKitSystemObjc.open_panel_cls()) {
+                .Some(p) => move p,
+                .None => fail os.Error.Unavailable { reason: "NSOpenPanel unavailable" },
+            }
+            defer objc.end_autoreleased(move panel)
+            AppKitSystemObjc.panel_set_choose_files(panel, 1u8)
+            AppKitSystemObjc.panel_set_choose_dirs(panel, 0u8)
+            AppKitSystemObjc.panel_set_multi(panel, 0u8)
+            let modal = AppKitSystemObjc.panel_run_modal(panel)
+            if modal != NS_MODAL_RESPONSE_OK {
+                return .None
+            }
+            match AppKitSystemObjc.panel_url(panel) {
+                .None => .None,
+                .Some(url) => {
+                    defer objc.end_autoreleased(move url)
+                    let uri = read_opt_ns_string(move AppKitSystemObjc.url_absolute_string(url))?
+                    let name = read_opt_ns_string(move AppKitSystemObjc.url_last_component(url))?
+                    .Some(os.PickedPhoto {
+                        uri,
+                        mime_type: "image/*",
+                        display_name: name,
+                        bytes: Vec.new<u8>(),
+                    })
+                },
+            }
+        })
+    }
+
+    fn pick_file(options: os.FilePickOptions) -> Option<os.PickedFile> fails { os.Error } {
+        os.validate_no_nul(options.title, "file picker title")?
+        objc.with_autorelease_pool(|| -> Option<os.PickedFile> {
+            let panel = match AppKitSystemObjc.open_panel_new(AppKitSystemObjc.open_panel_cls()) {
+                .Some(p) => move p,
+                .None => fail os.Error.Unavailable { reason: "NSOpenPanel unavailable" },
+            }
+            defer objc.end_autoreleased(move panel)
+            AppKitSystemObjc.panel_set_choose_files(panel, 1u8)
+            AppKitSystemObjc.panel_set_choose_dirs(panel, 0u8)
+            AppKitSystemObjc.panel_set_multi(panel, 0u8)
+            if !options.title.is_empty() {
+                let ns_title = os.apple.ns_string_from_str(options.title)?
+                defer objc.end_autoreleased(move ns_title)
+                AppKitSystemObjc.panel_set_title(panel, ns_title)
+            }
+            let modal = AppKitSystemObjc.panel_run_modal(panel)
+            if modal != NS_MODAL_RESPONSE_OK {
+                return .None
+            }
+            match AppKitSystemObjc.panel_url(panel) {
+                .None => .None,
+                .Some(url) => {
+                    defer objc.end_autoreleased(move url)
+                    let uri = read_opt_ns_string(move AppKitSystemObjc.url_absolute_string(url))?
+                    let name = read_opt_ns_string(move AppKitSystemObjc.url_last_component(url))?
+                    .Some(os.PickedFile {
+                        uri,
+                        mime_type: "application/octet-stream",
+                        display_name: name,
+                        size_bytes: 0u64,
+                        bytes: Vec.new<u8>(),
+                    })
+                },
+            }
+        })
+    }
+
+    fn check_permission(permission: str) -> os.PermissionStatus fails { os.Error } {
+        if permission.is_empty() {
+            fail os.Error.InvalidArgument { detail: "permission name cannot be empty" }
+        }
+        os.validate_no_nul(permission, "permission")?
+        fail os.Error.Unavailable {
+            reason: "query domain-specific macOS TCC permissions via Contacts/Location/Notifications services",
+        }
+    }
+
+    fn request_permissions(_request_code: i32, permissions: [str]) -> os.PermissionBatch fails { os.Error } {
+        if permissions.len() == 0u64 {
+            fail os.Error.InvalidArgument { detail: "permissions list cannot be empty" }
+        }
+        fail os.Error.Unavailable {
+            reason: "request domain-specific macOS TCC permissions via Contacts/Location/Notifications services",
+        }
+    }
+}

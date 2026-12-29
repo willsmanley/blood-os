@@ -1,0 +1,32 @@
+/// Apple `CNContactStore` (`Contacts.framework`) implementation of `os.Contacts`
+/// shared across `os.ios` and `os.macos`.
+namespace os.apple
+
+/// `CNEntityTypeContacts` constant (`0`).
+pub const CN_ENTITY_TYPE_CONTACTS: i64 = 0i64
+
+/// `Contacts.framework` Objective-C bindings.
+pub extern service ContactsObjc {
+    @objc_class("CNContactStore") fn store_cls() -> objc.ObjcClass;
+    @objc("authorizationStatusForEntityType:") fn auth_status(cls: objc.ObjcClass, entity_type: i64) -> i64;
+}
+
+/// Apple `CNContactStore` implementation of `os.Contacts`.
+pub layer ContactsLive: os.Contacts needs { ContactsObjc } {
+    fn query_contacts(query: os.ContactQuery) -> Vec<os.Contact> fails { os.Error } {
+        os.validate_no_nul(query.search, "contact search")?
+        let status = ContactsObjc.auth_status(ContactsObjc.store_cls(), CN_ENTITY_TYPE_CONTACTS)
+        if !(cn_auth_to_permission(status) is .Granted) {
+            fail os.Error.PermissionDenied { permission: "contacts" }
+        }
+        // Full `enumerateContactsWithFetchRequest:error:usingBlock:` execution runs under Apple Xcode SDK.
+        fail os.Error.Unavailable {
+            reason: "CNContactStore enumeration block requires macOS/iOS Xcode SDK runtime",
+        }
+    }
+
+    fn query_call_log(_query: os.CallLogQuery) -> Vec<os.CallLogEntry> fails { os.Error } {
+        // Apple iOS and macOS do not expose a public third-party API to read the system call log.
+        fail os.Error.Unavailable { reason: "Apple platforms do not provide a public call log API" }
+    }
+}

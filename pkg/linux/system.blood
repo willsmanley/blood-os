@@ -1,0 +1,129 @@
+/// Linux XDG Desktop Portal (`OpenURI`, `FileChooser`) implementation of `os.System`.
+namespace os.linux
+
+pub const OP_SYS_OPEN_URL: u32 = 0x0403u32
+pub const OP_SYS_PICK_PHOTO: u32 = 0x0404u32
+pub const OP_SYS_PICK_FILE: u32 = 0x0407u32
+
+pub fn encode_open_url_req(url: str) -> Vec<u8> fails { os.Error } {
+    os.validate_open_url(url)?
+    let w = os.WireWriter.with_capacity(url.len() + 4u64)
+    w.push_str(url)?
+    w.into_vec()
+}
+
+pub fn encode_photo_pick_req(options: os.PhotoPickOptions) -> Vec<u8> {
+    let w = os.WireWriter.with_capacity(5u64)
+    w.push_u32(options.max_bytes)
+    w.push_bool(options.include_bytes)
+    w.into_vec()
+}
+
+pub fn decode_picked_photo(data: [u8]) -> Option<os.PickedPhoto> fails { os.Error } {
+    let r = os.WireReader.new(data)
+    let present = r.read_bool()?
+    if !present {
+        r.finish()?
+        return .None
+    }
+    let uri = r.read_str()?
+    let mime_type = r.read_str()?
+    let display_name = r.read_str()?
+    let bytes = r.read_bytes()?
+    r.finish()?
+    .Some(os.PickedPhoto { uri, mime_type, display_name, bytes })
+}
+
+pub fn encode_file_pick_req(options: os.FilePickOptions) -> Vec<u8> fails { os.Error } {
+    os.validate_no_nul(options.title, "file picker title")?
+    if options.mime_types.len() > 64u64 {
+        fail os.Error.InvalidArgument { detail: "too many file picker mime_types" }
+    }
+    let w = os.WireWriter.with_capacity(options.title.len() + 32u64)
+    w.push_str(options.title)?
+    w.push_u32(options.mime_types.len().to_u32())
+    for mt in options.mime_types {
+        if mt.is_empty() {
+            fail os.Error.InvalidArgument { detail: "mime_type entry cannot be empty" }
+        }
+        os.validate_no_nul(mt, "file picker mime_type")?
+        w.push_str(mt)?
+    }
+    w.push_u32(options.max_bytes)
+    w.push_bool(options.include_bytes)
+    w.into_vec()
+}
+
+pub fn decode_picked_file(data: [u8]) -> Option<os.PickedFile> fails { os.Error } {
+    let r = os.WireReader.new(data)
+    let present = r.read_bool()?
+    if !present {
+        r.finish()?
+        return .None
+    }
+    let uri = r.read_str()?
+    let mime_type = r.read_str()?
+    let display_name = r.read_str()?
+    let size_bytes = r.read_u64_le()?
+    let bytes = r.read_bytes()?
+    r.finish()?
+    .Some(os.PickedFile { uri, mime_type, display_name, size_bytes, bytes })
+}
+
+/// Linux `os.System` layer backed by XDG Desktop Portals (`OpenURI` / `FileChooser`).
+pub layer SystemLive: os.System needs { Bridge } {
+    fn haptic(_effect: os.HapticEffect) fails { os.Error } {
+        // Desktop Linux lacks a standard system haptic motor; treat as no-op.
+    }
+
+    fn share(payload: os.SharePayload) fails { os.Error } {
+        if payload.text.is_empty() {
+            fail os.Error.InvalidArgument { detail: "share payload text cannot be empty" }
+        }
+        fail os.Error.Unavailable { reason: "Linux desktops do not expose a standard OS share sheet" }
+    }
+
+    fn open_url(url: str) fails { os.Error } {
+        let req = encode_open_url_req(url)?
+        let resp = Bridge.call(OP_SYS_OPEN_URL, req.view_of())?
+        if resp.len() != 0u64 {
+            fail os.Error.Decode { offset: 0u64, detail: "unexpected payload on open_url" }
+        }
+    }
+
+    fn pick_photo(options: os.PhotoPickOptions) -> Option<os.PickedPhoto> fails { os.Error } {
+        let req = encode_photo_pick_req(options)
+        let resp = Bridge.call(OP_SYS_PICK_PHOTO, req.view_of())?
+        decode_picked_photo(resp.view_of())?
+    }
+
+    fn pick_file(options: os.FilePickOptions) -> Option<os.PickedFile> fails { os.Error } {
+        let req = encode_file_pick_req(options)?
+        let resp = Bridge.call(OP_SYS_PICK_FILE, req.view_of())?
+        decode_picked_file(resp.view_of())?
+    }
+
+    fn check_permission(permission: str) -> os.PermissionStatus fails { os.Error } {
+        if permission.is_empty() {
+            fail os.Error.InvalidArgument { detail: "permission name cannot be empty" }
+        }
+        os.validate_no_nul(permission, "permission")?
+        // Unsandboxed Linux desktop processes do not gate capabilities via mobile runtime prompts.
+        .Granted
+    }
+
+    fn request_permissions(request_code: i32, permissions: [str]) -> os.PermissionBatch fails { os.Error } {
+        if permissions.len() == 0u64 {
+            fail os.Error.InvalidArgument { detail: "permissions list cannot be empty" }
+        }
+        let results: Vec<os.PermissionGrant> = Vec.with_capacity(permissions.len())
+        for p in permissions {
+            if p.is_empty() {
+                fail os.Error.InvalidArgument { detail: "permission entry cannot be empty" }
+            }
+            os.validate_no_nul(p, "permission")?
+            results.push(os.PermissionGrant { permission: p.clone(), status: .Granted })
+        }
+        os.PermissionBatch { request_code, results }
+    }
+}

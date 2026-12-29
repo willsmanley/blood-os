@@ -1,0 +1,143 @@
+/// Portable OS clipboard access with sensitive/OTP masking metadata.
+namespace os
+
+/// Snapshot of a clipboard entry recorded by `Clipboard.Memory`.
+@derive(Eq, Show)
+pub struct ClipboardEntry {
+    pub text: str
+    pub label: str
+    pub sensitive: bool
+}
+
+/// Capability service for OS clipboard reads and writes.
+pub service Clipboard {
+    /// Reads the current primary clipboard text, or `.None` if empty or non-text.
+    fn get_text() -> Option<str> fails { Error };
+    /// Writes `text` with `label`; when `sensitive` is `true`, marks the entry as sensitive
+    /// where supported (Android 13+ `EXTRA_IS_SENSITIVE`, Apple `localOnly`/concealed, Linux hint).
+    fn set_text(text: str, label: str, sensitive: bool) fails { Error };
+    /// Clears the primary clipboard entry.
+    fn clear() fails { Error };
+}
+
+/// Convenience helper for copying sensitive secrets (OTPs, API keys, passwords).
+pub fn Clipboard.set_sensitive(text: str, label: str) needs { Clipboard } fails { Error } {
+    Clipboard.set_text(text, label, true)?
+}
+
+/// Convenience helper for copying ordinary plain text.
+pub fn Clipboard.set_plain(text: str) needs { Clipboard } fails { Error } {
+    Clipboard.set_text(text, "text", false)?
+}
+
+// ============================================================================
+// Offline in-memory test layer (`Clipboard.Memory` + `ClipboardControl`)
+// ============================================================================
+
+priv struct MemClipboardState {
+    current: Option<ClipboardEntry>
+    write_count: u64
+    forced_error: Option<Error>
+}
+
+priv fn empty_mem_clipboard() -> MemClipboardState {
+    MemClipboardState {
+        current: .None,
+        write_count: 0u64,
+        forced_error: .None,
+    }
+}
+
+/// Test inspection and fault-injection control paired with `Clipboard.Memory`.
+pub shareable service ClipboardControl {
+    fn last_entry() -> Option<ClipboardEntry>;
+    fn write_count() -> u64;
+    fn set_error(err: Option<Error>);
+    fn reset();
+}
+
+/// Pure in-memory `Clipboard` layer for deterministic offline unit tests.
+pub layer Clipboard.Memory: Clipboard, ClipboardControl {
+    let state: std.sync.Shared<std.sync.Mutex<MemClipboardState>> =
+        std.sync.Shared.new_mutex<MemClipboardState>(empty_mem_clipboard())
+
+    fn get_text() -> Option<str> fails { Error } {
+        let result: Result<Option<str>, Error> = .Ok(.None)
+        std.sync.Shared.with_mutex<MemClipboardState, ()>(state, |mut st: MemClipboardState| {
+            if st.forced_error is .Some(err) {
+                result = .Err(err.clone())
+                return
+            }
+            result = match st.current {
+                .None => .Ok(.None),
+                .Some(entry) => .Ok(.Some(entry.text.clone())),
+            }
+        })
+        match move result {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn set_text(text: str, label: str, sensitive: bool) fails { Error } {
+        validate_no_nul(label, "clipboard label")?
+        let err_out: Option<Error> = .None
+        std.sync.Shared.with_mutex<MemClipboardState, ()>(state, |mut st: MemClipboardState| {
+            if st.forced_error is .Some(err) {
+                err_out = .Some(err.clone())
+                return
+            }
+            st.current = .Some(ClipboardEntry {
+                text: text.clone(),
+                label: label.clone(),
+                sensitive,
+            })
+            st.write_count += 1u64
+        })
+        if err_out is .Some(e) {
+            fail e
+        }
+    }
+
+    fn clear() fails { Error } {
+        let err_out: Option<Error> = .None
+        std.sync.Shared.with_mutex<MemClipboardState, ()>(state, |mut st: MemClipboardState| {
+            if st.forced_error is .Some(err) {
+                err_out = .Some(err.clone())
+                return
+            }
+            st.current = .None
+        })
+        if err_out is .Some(e) {
+            fail e
+        }
+    }
+
+    fn last_entry() -> Option<ClipboardEntry> {
+        let out: Option<ClipboardEntry> = .None
+        std.sync.Shared.with_mutex<MemClipboardState, ()>(state, |mut st: MemClipboardState| {
+            out = st.current.clone()
+        })
+        out
+    }
+
+    fn write_count() -> u64 {
+        let n: u64 = 0u64
+        std.sync.Shared.with_mutex<MemClipboardState, ()>(state, |mut st: MemClipboardState| {
+            n = st.write_count
+        })
+        n
+    }
+
+    fn set_error(err: Option<Error>) {
+        std.sync.Shared.with_mutex<MemClipboardState, ()>(state, |mut st: MemClipboardState| {
+            st.forced_error = err.clone()
+        })
+    }
+
+    fn reset() {
+        std.sync.Shared.with_mutex<MemClipboardState, ()>(state, |mut st: MemClipboardState| {
+            st = empty_mem_clipboard()
+        })
+    }
+}

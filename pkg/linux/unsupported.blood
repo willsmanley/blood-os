@@ -1,0 +1,67 @@
+/// Typed `Unavailable` fallback layers for mobile-only OS surfaces on Linux desktops
+/// so callers wiring `os.linux.Live` satisfy all 9 `os` services cleanly.
+namespace os.linux
+
+/// Linux desktop fallback for `os.Biometrics`.
+pub layer BiometricsUnsupported: os.Biometrics {
+    fn availability(_allow_device_credential: bool) -> os.BiometricAvailability fails { os.Error } {
+        .Unsupported
+    }
+
+    fn authenticate(_request: os.BiometricPromptRequest) -> os.BiometricResult fails { os.Error } {
+        fail os.Error.Unavailable { reason: "biometric prompt not wired on Linux desktop" }
+    }
+}
+
+/// Linux desktop fallback for `os.Contacts`.
+pub layer ContactsUnsupported: os.Contacts {
+    fn query_contacts(_query: os.ContactQuery) -> Vec<os.Contact> fails { os.Error } {
+        fail os.Error.Unavailable { reason: "system contacts store not available on Linux desktop" }
+    }
+
+    fn query_call_log(_query: os.CallLogQuery) -> Vec<os.CallLogEntry> fails { os.Error } {
+        fail os.Error.Unavailable { reason: "call log not available on Linux desktop" }
+    }
+}
+
+/// Linux desktop fallback for `os.Location`.
+pub layer LocationUnsupported: os.Location {
+    fn permission_state() -> os.LocationPermissionState fails { os.Error } {
+        .Restricted
+    }
+
+    fn current_location(_accuracy: os.LocationAccuracy) -> Option<os.LocationFix> fails { os.Error } {
+        fail os.Error.Unavailable { reason: "GeoClue location backend not wired on Linux desktop" }
+    }
+}
+
+/// Linux desktop fallback for `os.Telecom`.
+pub layer TelecomUnsupported: os.Telecom {
+    fn active_calls() -> Vec<os.CallInfo> fails { os.Error } {
+        fail os.Error.Unavailable { reason: "Telecom InCallService not available on Linux desktop" }
+    }
+
+    fn send_command(_call_id: str, _command: os.CallCommand) fails { os.Error } {
+        fail os.Error.Unavailable { reason: "Telecom InCallService not available on Linux desktop" }
+    }
+
+    fn set_muted(_muted: bool) fails { os.Error } {
+        fail os.Error.Unavailable { reason: "Telecom InCallService not available on Linux desktop" }
+    }
+
+    fn set_audio_route(_route: os.AudioRoute) fails { os.Error } {
+        fail os.Error.Unavailable { reason: "Telecom InCallService not available on Linux desktop" }
+    }
+
+    fn audio_state() -> os.CallAudioState fails { os.Error } {
+        fail os.Error.Unavailable { reason: "Telecom InCallService not available on Linux desktop" }
+    }
+
+    fn is_default_dialer() -> bool fails { os.Error } {
+        false
+    }
+
+    fn request_default_dialer() -> bool fails { os.Error } {
+        fail os.Error.Unavailable { reason: "default dialer role not available on Linux desktop" }
+    }
+}

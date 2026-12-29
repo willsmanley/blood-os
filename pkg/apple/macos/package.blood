@@ -1,0 +1,57 @@
+/// `os.macos`: macOS implementation of all 9 portable `os` services built on Blood's `pkg/objc`
+/// and `os.apple` (`NSPasteboard`, `AppKit`, `NSWorkspace`, `NSHapticFeedbackManager`, `NSOpenPanel`,
+/// plus shared Security Keychain, `UNUserNotificationCenter`, `LocalAuthentication`, `CNContactStore`,
+/// and `CoreLocation`).
+///
+/// Compile-checked and LLVM-IR-verified for `macos-arm64` on Linux; runtime verification and
+/// framework linking require macOS with Xcode SDK.
+Package {
+    name: "os.macos"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "os" }
+        Dep { name: "os.apple", allow_ffi: true }
+        Dep { name: "objc", source: .Blood, allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "blood_os_macos_abi_version",
+            "NSPasteboard",
+            "generalPasteboard",
+            "stringForType:",
+            "clearContents",
+            "setString:forType:",
+            "NSHapticFeedbackManager",
+            "defaultPerformer",
+            "performFeedbackPattern:performanceTime:",
+            "NSWorkspace",
+            "sharedWorkspace",
+            "openURL:",
+            "NSOpenPanel",
+            "openPanel",
+            "setCanChooseFiles:",
+            "setCanChooseDirectories:",
+            "setAllowsMultipleSelection:",
+            "setTitle:",
+            "runModal",
+            "URL",
+            "absoluteString",
+            "lastPathComponent",
+        ]
+        macos: Link {
+            frameworks: [
+                "Foundation",
+                "AppKit",
+                "Security",
+                "UserNotifications",
+                "LocalAuthentication",
+                "Contacts",
+                "CoreLocation",
+                "CoreAudio",
+                "AVFAudio",
+            ]
+        }
+    }
+}

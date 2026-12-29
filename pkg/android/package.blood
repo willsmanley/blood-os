@@ -1,0 +1,19 @@
+/// `os.android`: Android implementation of all 9 portable `os` services over a C23 JNI
+/// bridge (`native/android_os_jni.c`) and pure-Java Android host shims (`java/`).
+Package {
+    name: "os.android"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "os" }
+    ]
+    ffi: Ffi {
+        symbols: ["blood_android_os_*"]
+        common: Link {
+            c_sources: ["native/android_os_jni.c"]
+            include_dirs: ["native"]
+            c_flags: ["-std=c23", "-Wall", "-Wextra"]
+        }
+    }
+}

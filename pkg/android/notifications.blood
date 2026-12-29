@@ -1,0 +1,162 @@
+/// Android NotificationManager wire codecs and `NotificationsLive` implementation of `os.Notifications`.
+namespace os.android
+
+pub const OP_NOTIF_CREATE_CHANNEL: u32 = 0x0301u32
+pub const OP_NOTIF_POST: u32 = 0x0302u32
+pub const OP_NOTIF_CANCEL: u32 = 0x0303u32
+pub const OP_NOTIF_CANCEL_ALL: u32 = 0x0304u32
+
+pub fn encode_notification_channel(ch: os.NotificationChannel) -> Vec<u8> fails { os.Error } {
+    if ch.id.is_empty() {
+        fail os.Error.InvalidArgument { detail: "notification channel id cannot be empty" }
+    }
+    if ch.name.is_empty() {
+        fail os.Error.InvalidArgument { detail: "notification channel name cannot be empty" }
+    }
+    os.validate_no_nul(ch.id, "notification channel id")?
+    let w = os.WireWriter.with_capacity(ch.id.len() + ch.name.len() + ch.description.len() + 16u64)
+    w.push_str(ch.id)?
+    w.push_str(ch.name)?
+    w.push_str(ch.description)?
+    w.push_u8(ch.importance.to_tag())
+    w.push_bool(ch.vibration)
+    w.push_bool(ch.badge)
+    w.into_vec()
+}
+
+pub fn decode_notification_channel(data: [u8]) -> os.NotificationChannel fails { os.Error } {
+    let r = os.WireReader.new(data)
+    let id = r.read_str()?
+    let name = r.read_str()?
+    let description = r.read_str()?
+    let imp_off = r.pos()
+    let importance = os.Importance.from_tag(r.read_u8()?, imp_off)?
+    let vibration = r.read_bool()?
+    let badge = r.read_bool()?
+    r.finish()?
+    os.NotificationChannel { id, name, description, importance, vibration, badge }
+}
+
+pub fn encode_notification_request(req: os.NotificationRequest) -> Vec<u8> fails { os.Error } {
+    if req.channel_id.is_empty() {
+        fail os.Error.InvalidArgument { detail: "notification channel_id cannot be empty" }
+    }
+    os.validate_no_nul(req.channel_id, "notification channel_id")?
+    os.validate_no_nul(req.tag, "notification tag")?
+    let w = os.WireWriter.with_capacity(128u64)
+    w.push_i32(req.id)
+    w.push_str(req.tag)?
+    w.push_str(req.channel_id)?
+    w.push_str(req.title)?
+    w.push_str(req.body)?
+    w.push_str(req.deep_link)?
+    w.push_str(req.group_key)?
+    w.push_bool(req.ongoing)
+    w.push_bool(req.auto_cancel)
+    w.push_u32(req.actions.len().to_u32())
+    for act in req.actions {
+        w.push_str(act.id)?
+        w.push_str(act.title)?
+        w.push_str(act.deep_link)?
+    }
+    w.into_vec()
+}
+
+pub fn decode_notification_request(data: [u8]) -> os.NotificationRequest fails { os.Error } {
+    let r = os.WireReader.new(data)
+    let id = r.read_i32()?
+    let tag = r.read_str()?
+    let channel_id = r.read_str()?
+    let title = r.read_str()?
+    let body = r.read_str()?
+    let deep_link = r.read_str()?
+    let group_key = r.read_str()?
+    let ongoing = r.read_bool()?
+    let auto_cancel = r.read_bool()?
+    let count = r.read_u32_le()?.to_u64()
+    if count > 32u64 {
+        fail os.Error.Decode { offset: r.pos(), detail: "too many notification actions" }
+    }
+    let actions: Vec<os.NotificationAction> = Vec.with_capacity(count)
+    for _ in 0u64..count {
+        let act_id = r.read_str()?
+        let act_title = r.read_str()?
+        let act_link = r.read_str()?
+        actions.push(os.NotificationAction { id: act_id, title: act_title, deep_link: act_link })
+    }
+    r.finish()?
+    os.NotificationRequest {
+        id,
+        tag,
+        channel_id,
+        title,
+        body,
+        deep_link,
+        group_key,
+        ongoing,
+        auto_cancel,
+        actions,
+    }
+}
+
+pub fn encode_notification_cancel(id: i32, tag: str) -> Vec<u8> fails { os.Error } {
+    os.validate_no_nul(tag, "notification tag")?
+    let w = os.WireWriter.with_capacity(tag.len() + 8u64)
+    w.push_i32(id)
+    w.push_str(tag)?
+    w.into_vec()
+}
+
+pub fn encode_notification_tap(tap: os.NotificationTap) -> Vec<u8> fails { os.Error } {
+    let w = os.WireWriter.with_capacity(tap.tag.len() + tap.action_id.len() + tap.deep_link.len() + 16u64)
+    w.push_i32(tap.id)
+    w.push_str(tap.tag)?
+    w.push_str(tap.action_id)?
+    w.push_str(tap.deep_link)?
+    w.into_vec()
+}
+
+pub fn decode_notification_tap(data: [u8]) -> os.NotificationTap fails { os.Error } {
+    let r = os.WireReader.new(data)
+    let id = r.read_i32()?
+    let tag = r.read_str()?
+    let action_id = r.read_str()?
+    let deep_link = r.read_str()?
+    r.finish()?
+    os.NotificationTap { id, tag, action_id, deep_link }
+}
+
+/// Production `os.Notifications` layer backed by `Bridge` (`AndroidNotifications.java`).
+pub layer NotificationsLive: os.Notifications needs { Bridge } {
+    fn create_channel(channel: os.NotificationChannel) fails { os.Error } {
+        let req = encode_notification_channel(channel)?
+        let resp = Bridge.call(OP_NOTIF_CREATE_CHANNEL, req.view_of())?
+        if resp.len() != 0u64 {
+            fail os.Error.Decode { offset: 0u64, detail: "unexpected payload on create_channel" }
+        }
+    }
+
+    fn post(request: os.NotificationRequest) fails { os.Error } {
+        let req = encode_notification_request(request)?
+        let resp = Bridge.call(OP_NOTIF_POST, req.view_of())?
+        if resp.len() != 0u64 {
+            fail os.Error.Decode { offset: 0u64, detail: "unexpected payload on notification post" }
+        }
+    }
+
+    fn cancel(id: i32, tag: str) fails { os.Error } {
+        let req = encode_notification_cancel(id, tag)?
+        let resp = Bridge.call(OP_NOTIF_CANCEL, req.view_of())?
+        if resp.len() != 0u64 {
+            fail os.Error.Decode { offset: 0u64, detail: "unexpected payload on notification cancel" }
+        }
+    }
+
+    fn cancel_all() fails { os.Error } {
+        let empty: [u8; 0] = []
+        let resp = Bridge.call(OP_NOTIF_CANCEL_ALL, empty)?
+        if resp.len() != 0u64 {
+            fail os.Error.Decode { offset: 0u64, detail: "unexpected payload on cancel_all" }
+        }
+    }
+}

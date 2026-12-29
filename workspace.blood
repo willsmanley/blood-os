@@ -1,0 +1,19 @@
+/// Multi-platform OS capability bindings for Blood 0.0.26.
+///
+/// - `pkg/os`: pure Blood portable `service` traits, typed structs/errors, URL allowlist,
+///   binary wire codec, and deterministic `Memory` test layers (`caps: []`, zero FFI).
+/// - `pkg/android`: Android backend (`os.android`) over C23 JNI bridge + pure-Java shims.
+/// - `pkg/linux`: Linux desktop backend (`os.linux`) over C23 D-Bus / portal / audio shim.
+/// - `pkg/apple/common`: shared Darwin/Apple Objective-C bindings (`os.apple`) via `pkg/objc`.
+/// - `pkg/apple/ios`: iOS backend (`os.ios`) via `pkg/objc`.
+/// - `pkg/apple/macos`: macOS backend (`os.macos`) via `pkg/objc`.
+Workspace {
+    members: [
+        "pkg/os",
+        "pkg/android",
+        "pkg/linux",
+        "pkg/apple/common",
+        "pkg/apple/ios",
+        "pkg/apple/macos",
+    ]
+}

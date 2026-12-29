@@ -1,0 +1,125 @@
+/// Android ContactsContract and CallLog wire codecs and `ContactsLive` implementation of `os.Contacts`.
+namespace os.android
+
+pub const OP_CONTACTS_QUERY: u32 = 0x0501u32
+pub const OP_CONTACTS_CALL_LOG: u32 = 0x0502u32
+
+pub fn encode_contact_query(q: os.ContactQuery) -> Vec<u8> fails { os.Error } {
+    os.validate_no_nul(q.search, "contact search")?
+    let w = os.WireWriter.with_capacity(q.search.len() + 9u64)
+    w.push_str(q.search)?
+    w.push_u32(q.limit)
+    w.push_bool(q.starred_only)
+    w.into_vec()
+}
+
+pub fn encode_contacts(items: [os.Contact]) -> Vec<u8> fails { os.Error } {
+    let w = os.WireWriter.with_capacity(items.len() * 64u64 + 4u64)
+    w.push_u32(items.len().to_u32())
+    for c in items {
+        w.push_i64(c.id)
+        w.push_str(c.lookup_key)?
+        w.push_str(c.display_name)?
+        w.push_u32(c.phone_numbers.len().to_u32())
+        for phone in c.phone_numbers {
+            w.push_str(phone)?
+        }
+        w.push_opt_str(c.photo_uri)?
+        w.push_bool(c.starred)
+    }
+    w.into_vec()
+}
+
+pub fn decode_contacts(data: [u8]) -> Vec<os.Contact> fails { os.Error } {
+    let r = os.WireReader.new(data)
+    let count = r.read_u32_le()?.to_u64()
+    if count > 100_000u64 {
+        fail os.Error.Decode { offset: r.pos(), detail: "contact count out of bounds" }
+    }
+    let out: Vec<os.Contact> = Vec.with_capacity(count)
+    for _ in 0u64..count {
+        let id = r.read_i64()?
+        let lookup_key = r.read_str()?
+        let display_name = r.read_str()?
+        let phone_count = r.read_u32_le()?.to_u64()
+        if phone_count > 128u64 {
+            fail os.Error.Decode { offset: r.pos(), detail: "phone number count out of bounds" }
+        }
+        let phone_numbers: Vec<str> = Vec.with_capacity(phone_count)
+        for _ in 0u64..phone_count {
+            phone_numbers.push(r.read_str()?)
+        }
+        let photo_uri = r.read_opt_str()?
+        let starred = r.read_bool()?
+        out.push(os.Contact { id, lookup_key, display_name, phone_numbers, photo_uri, starred })
+    }
+    r.finish()?
+    out
+}
+
+pub fn encode_call_log_query(q: os.CallLogQuery) -> Vec<u8> {
+    let w = os.WireWriter.with_capacity(13u64)
+    w.push_u32(q.limit)
+    w.push_i64(q.since_ms)
+    w.push_bool(q.missed_only)
+    w.into_vec()
+}
+
+pub fn encode_call_log(entries: [os.CallLogEntry]) -> Vec<u8> fails { os.Error } {
+    let w = os.WireWriter.with_capacity(entries.len() * 64u64 + 4u64)
+    w.push_u32(entries.len().to_u32())
+    for e in entries {
+        w.push_i64(e.id)
+        w.push_str(e.number)?
+        w.push_opt_str(e.cached_name)?
+        w.push_u8(e.call_type.to_tag())
+        w.push_i64(e.timestamp_ms)
+        w.push_i64(e.duration_secs)
+        w.push_bool(e.is_new)
+    }
+    w.into_vec()
+}
+
+pub fn decode_call_log(data: [u8]) -> Vec<os.CallLogEntry> fails { os.Error } {
+    let r = os.WireReader.new(data)
+    let count = r.read_u32_le()?.to_u64()
+    if count > 100_000u64 {
+        fail os.Error.Decode { offset: r.pos(), detail: "call log count out of bounds" }
+    }
+    let out: Vec<os.CallLogEntry> = Vec.with_capacity(count)
+    for _ in 0u64..count {
+        let id = r.read_i64()?
+        let number = r.read_str()?
+        let cached_name = r.read_opt_str()?
+        let call_type = os.CallType.from_tag(r.read_u8()?)
+        let timestamp_ms = r.read_i64()?
+        let duration_secs = r.read_i64()?
+        let is_new = r.read_bool()?
+        out.push(os.CallLogEntry {
+            id,
+            number,
+            cached_name,
+            call_type,
+            timestamp_ms,
+            duration_secs,
+            is_new,
+        })
+    }
+    r.finish()?
+    out
+}
+
+/// Production `os.Contacts` layer backed by `Bridge` (`AndroidContacts.java`).
+pub layer ContactsLive: os.Contacts needs { Bridge } {
+    fn query_contacts(query: os.ContactQuery) -> Vec<os.Contact> fails { os.Error } {
+        let req = encode_contact_query(query)?
+        let resp = Bridge.call(OP_CONTACTS_QUERY, req.view_of())?
+        decode_contacts(resp.view_of())?
+    }
+
+    fn query_call_log(query: os.CallLogQuery) -> Vec<os.CallLogEntry> fails { os.Error } {
+        let req = encode_call_log_query(query)
+        let resp = Bridge.call(OP_CONTACTS_CALL_LOG, req.view_of())?
+        decode_call_log(resp.view_of())?
+    }
+}

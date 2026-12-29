@@ -1,0 +1,200 @@
+/// iOS `AVAudioSession` (`AVFAudio.framework`) implementation of `os.Audio`.
+namespace os.ios
+
+/// `AVAudioSessionPortOverride` (`NSUInteger`, 64-bit on Darwin: `None = 0`, `Speaker = 'spkr'`).
+pub const AV_AUDIO_OVERRIDE_NONE: u64 = 0u64
+pub const AV_AUDIO_OVERRIDE_SPEAKER: u64 = 0x7370_6b72u64
+
+/// `AVFAudio.framework` `AVAudioSession` Objective-C bindings.
+pub extern service AvAudioSessionObjc {
+    @objc_class("AVAudioSession") fn cls() -> objc.ObjcClass;
+    @objc("sharedInstance") fn shared(cls: objc.ObjcClass) -> Option<objc.Id<objc.AnyObj>>;
+    @objc("setActive:error:") fn set_active(
+        session: objc.Id<objc.AnyObj>,
+        active: u8,
+        err_out: Option<std.ffi.Ptr<u8>>,
+    ) -> u8;
+    @objc("overrideOutputAudioPort:error:") fn override_port(
+        session: objc.Id<objc.AnyObj>,
+        port_override: u64,
+        err_out: Option<std.ffi.Ptr<u8>>,
+    ) -> u8;
+    @objc("currentRoute") fn current_route(session: objc.Id<objc.AnyObj>) -> Option<objc.Id<objc.AnyObj>>;
+    @objc("outputs") fn route_outputs(route: objc.Id<objc.AnyObj>) -> Option<objc.Id<objc.AnyObj>>;
+    @objc("inputs") fn route_inputs(route: objc.Id<objc.AnyObj>) -> Option<objc.Id<objc.AnyObj>>;
+    @objc("portType") fn port_type(desc: objc.Id<objc.AnyObj>) -> Option<objc.Id<objc.AnyObj>>;
+    @objc("portName") fn port_name(desc: objc.Id<objc.AnyObj>) -> Option<objc.Id<objc.AnyObj>>;
+    @objc("UID") fn port_uid(desc: objc.Id<objc.AnyObj>) -> Option<objc.Id<objc.AnyObj>>;
+}
+
+/// Maps Apple `AVAudioSessionPort*` string identifiers to portable `os.AudioDeviceKind`.
+pub fn av_port_to_device_kind(port_type: str) -> os.AudioDeviceKind {
+    if port_type == "Receiver" {
+        .BuiltInEarpiece
+    } else if port_type == "Speaker" {
+        .BuiltInSpeaker
+    } else if port_type == "Headphones" {
+        .WiredHeadphones
+    } else if port_type == "HeadsetMic" {
+        .WiredHeadset
+    } else if port_type == "BluetoothHFP" {
+        .BluetoothSco
+    } else if port_type == "BluetoothA2DP" {
+        .BluetoothA2dp
+    } else if port_type == "BluetoothLE" {
+        .BluetoothLe
+    } else if port_type == "USBAudio" {
+        .UsbAudio
+    } else if port_type == "HDMI" {
+        .Hdmi
+    } else {
+        .Unknown
+    }
+}
+
+/// Maps Apple `AVAudioSessionPort*` string identifiers to portable `os.AudioRoute`.
+pub fn av_port_to_route(port_type: str) -> os.AudioRoute {
+    match av_port_to_device_kind(port_type) {
+        .BuiltInEarpiece => .Earpiece,
+        .BuiltInSpeaker => .Speaker,
+        .WiredHeadset | .WiredHeadphones | .UsbAudio => .WiredHeadset,
+        .BluetoothSco | .BluetoothA2dp | .BluetoothLe => .Bluetooth,
+        .Hdmi | .Unknown => .Unknown,
+    }
+}
+
+priv fn read_opt_ns_string(move opt: Option<objc.Id<objc.AnyObj>>) -> str needs {
+    os.apple.FoundationObjc,
+    objc.AutoreleasePool,
+} fails { os.Error } {
+    match move opt {
+        .None => "",
+        .Some(ns) => {
+            defer objc.end_autoreleased(move ns)
+            os.apple.str_from_ns_string(ns)? ?? ""
+        },
+    }
+}
+
+priv fn append_route_ports(
+    arr: objc.Id<objc.AnyObj>,
+    is_output: bool,
+    mut out: Vec<os.AudioDevice>,
+) needs { AvAudioSessionObjc, os.apple.FoundationObjc, objc.AutoreleasePool } fails { os.Error } {
+    let n = os.apple.FoundationObjc.ns_array_count(arr)
+    for i in 0u64..n {
+        if os.apple.FoundationObjc.ns_array_at(arr, i) is .Some(desc) {
+            defer objc.end_autoreleased(move desc)
+            let uid = read_opt_ns_string(move AvAudioSessionObjc.port_uid(desc))?
+            let name = read_opt_ns_string(move AvAudioSessionObjc.port_name(desc))?
+            let ptype = read_opt_ns_string(move AvAudioSessionObjc.port_type(desc))?
+            out.push(os.AudioDevice {
+                id: uid,
+                name,
+                kind: av_port_to_device_kind(ptype),
+                is_output,
+                is_input: !is_output,
+                is_active: true,
+            })
+        }
+    }
+}
+
+/// iOS `AVAudioSession` implementation of `os.Audio`.
+pub layer AudioLive: os.Audio needs {
+    AvAudioSessionObjc,
+    os.apple.FoundationObjc,
+    objc.AutoreleasePool,
+} {
+    fn request_focus(_kind: os.AudioFocusKind) -> os.AudioFocusState fails { os.Error } {
+        objc.with_autorelease_pool(|| -> os.AudioFocusState {
+            let sess = match AvAudioSessionObjc.shared(AvAudioSessionObjc.cls()) {
+                .Some(s) => move s,
+                .None => fail os.Error.Unavailable { reason: "AVAudioSession.sharedInstance returned nil" },
+            }
+            defer objc.end_autoreleased(move sess)
+            let ok = AvAudioSessionObjc.set_active(sess, 1u8, .None) != 0u8
+            if ok { .Granted } else { .Failed }
+        })
+    }
+
+    fn abandon_focus() fails { os.Error } {
+        objc.with_autorelease_pool(|| -> () {
+            let sess = match AvAudioSessionObjc.shared(AvAudioSessionObjc.cls()) {
+                .Some(s) => move s,
+                .None => fail os.Error.Unavailable { reason: "AVAudioSession.sharedInstance returned nil" },
+            }
+            defer objc.end_autoreleased(move sess)
+            let _ = AvAudioSessionObjc.set_active(sess, 0u8, .None)
+        })
+    }
+
+    fn list_devices() -> Vec<os.AudioDevice> fails { os.Error } {
+        objc.with_autorelease_pool(|| -> Vec<os.AudioDevice> {
+            let sess = match AvAudioSessionObjc.shared(AvAudioSessionObjc.cls()) {
+                .Some(s) => move s,
+                .None => fail os.Error.Unavailable { reason: "AVAudioSession.sharedInstance returned nil" },
+            }
+            defer objc.end_autoreleased(move sess)
+            let out: Vec<os.AudioDevice> = Vec.new<os.AudioDevice>()
+            if AvAudioSessionObjc.current_route(sess) is .Some(route) {
+                defer objc.end_autoreleased(move route)
+                if AvAudioSessionObjc.route_outputs(route) is .Some(outs) {
+                    defer objc.end_autoreleased(move outs)
+                    append_route_ports(outs, true, mut out)?
+                }
+                if AvAudioSessionObjc.route_inputs(route) is .Some(ins) {
+                    defer objc.end_autoreleased(move ins)
+                    append_route_ports(ins, false, mut out)?
+                }
+            }
+            out
+        })
+    }
+
+    fn active_route() -> os.AudioRoute fails { os.Error } {
+        objc.with_autorelease_pool(|| -> os.AudioRoute {
+            let sess = match AvAudioSessionObjc.shared(AvAudioSessionObjc.cls()) {
+                .Some(s) => move s,
+                .None => fail os.Error.Unavailable { reason: "AVAudioSession.sharedInstance returned nil" },
+            }
+            defer objc.end_autoreleased(move sess)
+            let result = os.AudioRoute.Unknown
+            if AvAudioSessionObjc.current_route(sess) is .Some(route) {
+                defer objc.end_autoreleased(move route)
+                if AvAudioSessionObjc.route_outputs(route) is .Some(outs) {
+                    defer objc.end_autoreleased(move outs)
+                    if os.apple.FoundationObjc.ns_array_count(outs) > 0u64 {
+                        if os.apple.FoundationObjc.ns_array_at(outs, 0u64) is .Some(desc) {
+                            defer objc.end_autoreleased(move desc)
+                            let pt = read_opt_ns_string(move AvAudioSessionObjc.port_type(desc))?
+                            result = av_port_to_route(pt)
+                        }
+                    }
+                }
+            }
+            result
+        })
+    }
+
+    fn set_route(route: os.AudioRoute) fails { os.Error } {
+        if route.to_mask() == 0u32 {
+            fail os.Error.InvalidArgument { detail: "cannot switch to Unknown audio route" }
+        }
+        objc.with_autorelease_pool(|| -> () {
+            let sess = match AvAudioSessionObjc.shared(AvAudioSessionObjc.cls()) {
+                .Some(s) => move s,
+                .None => fail os.Error.Unavailable { reason: "AVAudioSession.sharedInstance returned nil" },
+            }
+            defer objc.end_autoreleased(move sess)
+            let port_override = match route {
+                .Speaker => AV_AUDIO_OVERRIDE_SPEAKER,
+                .Earpiece | .WiredHeadset | .Bluetooth | .Streaming | .Unknown => AV_AUDIO_OVERRIDE_NONE,
+            }
+            let ok = AvAudioSessionObjc.override_port(sess, port_override, .None) != 0u8
+            if !ok {
+                fail os.Error.Host { code: -1i32, message: "AVAudioSession overrideOutputAudioPort: failed" }
+            }
+        })
+    }
+}

@@ -1,0 +1,347 @@
+/// Portable OS audio focus, device route enumeration, and output route switching (`Audio`).
+namespace os
+
+/// Audio focus acquisition mode.
+@derive(Copy, Eq, Show)
+pub enum AudioFocusKind {
+    Gain,
+    GainTransient,
+    GainTransientMayDuck,
+    GainTransientExclusive,
+}
+
+pub fn AudioFocusKind.to_tag(kind: AudioFocusKind) -> u8 {
+    match kind {
+        .Gain => 0u8,
+        .GainTransient => 1u8,
+        .GainTransientMayDuck => 2u8,
+        .GainTransientExclusive => 3u8,
+    }
+}
+
+pub fn AudioFocusKind.from_tag(tag: u8, offset: u64) -> AudioFocusKind fails { Error } {
+    if tag == 0u8 {
+        .Gain
+    } else if tag == 1u8 {
+        .GainTransient
+    } else if tag == 2u8 {
+        .GainTransientMayDuck
+    } else if tag == 3u8 {
+        .GainTransientExclusive
+    } else {
+        fail Error.Decode { offset, detail: "unknown audio focus kind tag" }
+    }
+}
+
+/// Outcome of an audio focus request.
+@derive(Copy, Eq, Show)
+pub enum AudioFocusState {
+    Granted,
+    Delayed,
+    Failed,
+    Released,
+}
+
+pub fn AudioFocusState.to_tag(st: AudioFocusState) -> u8 {
+    match st {
+        .Granted => 0u8,
+        .Delayed => 1u8,
+        .Failed => 2u8,
+        .Released => 3u8,
+    }
+}
+
+pub fn AudioFocusState.from_tag(tag: u8, offset: u64) -> AudioFocusState fails { Error } {
+    if tag == 0u8 {
+        .Granted
+    } else if tag == 1u8 {
+        .Delayed
+    } else if tag == 2u8 {
+        .Failed
+    } else if tag == 3u8 {
+        .Released
+    } else {
+        fail Error.Decode { offset, detail: "unknown audio focus state tag" }
+    }
+}
+
+/// Hardware category of an enumerated OS audio endpoint.
+@derive(Copy, Eq, Show)
+pub enum AudioDeviceKind {
+    BuiltInEarpiece,
+    BuiltInSpeaker,
+    WiredHeadset,
+    WiredHeadphones,
+    BluetoothSco,
+    BluetoothA2dp,
+    BluetoothLe,
+    UsbAudio,
+    Hdmi,
+    Unknown,
+}
+
+pub fn AudioDeviceKind.to_tag(kind: AudioDeviceKind) -> u8 {
+    match kind {
+        .BuiltInEarpiece => 1u8,
+        .BuiltInSpeaker => 2u8,
+        .WiredHeadset => 3u8,
+        .WiredHeadphones => 4u8,
+        .BluetoothSco => 5u8,
+        .BluetoothA2dp => 6u8,
+        .BluetoothLe => 7u8,
+        .UsbAudio => 8u8,
+        .Hdmi => 9u8,
+        .Unknown => 0u8,
+    }
+}
+
+pub fn AudioDeviceKind.from_tag(tag: u8) -> AudioDeviceKind {
+    if tag == 1u8 {
+        .BuiltInEarpiece
+    } else if tag == 2u8 {
+        .BuiltInSpeaker
+    } else if tag == 3u8 {
+        .WiredHeadset
+    } else if tag == 4u8 {
+        .WiredHeadphones
+    } else if tag == 5u8 {
+        .BluetoothSco
+    } else if tag == 6u8 {
+        .BluetoothA2dp
+    } else if tag == 7u8 {
+        .BluetoothLe
+    } else if tag == 8u8 {
+        .UsbAudio
+    } else if tag == 9u8 {
+        .Hdmi
+    } else {
+        .Unknown
+    }
+}
+
+/// Enumerated audio input/output device.
+@derive(Eq, Show)
+pub struct AudioDevice {
+    pub id: str
+    pub name: str
+    pub kind: AudioDeviceKind
+    pub is_output: bool
+    pub is_input: bool
+    pub is_active: bool
+}
+
+/// Audio output route (bitmask values align with Android `CallAudioState.ROUTE_*`).
+@derive(Copy, Eq, Show)
+pub enum AudioRoute {
+    Earpiece,
+    Bluetooth,
+    WiredHeadset,
+    Speaker,
+    Streaming,
+    Unknown,
+}
+
+pub const AUDIO_ROUTE_EARPIECE_BIT: u32 = 1u32
+pub const AUDIO_ROUTE_BLUETOOTH_BIT: u32 = 2u32
+pub const AUDIO_ROUTE_WIRED_HEADSET_BIT: u32 = 4u32
+pub const AUDIO_ROUTE_SPEAKER_BIT: u32 = 8u32
+pub const AUDIO_ROUTE_STREAMING_BIT: u32 = 16u32
+pub const AUDIO_ROUTE_DEFAULT_MASK: u32 = 9u32
+
+pub fn AudioRoute.to_mask(route: AudioRoute) -> u32 {
+    match route {
+        .Earpiece => AUDIO_ROUTE_EARPIECE_BIT,
+        .Bluetooth => AUDIO_ROUTE_BLUETOOTH_BIT,
+        .WiredHeadset => AUDIO_ROUTE_WIRED_HEADSET_BIT,
+        .Speaker => AUDIO_ROUTE_SPEAKER_BIT,
+        .Streaming => AUDIO_ROUTE_STREAMING_BIT,
+        .Unknown => 0u32,
+    }
+}
+
+pub fn AudioRoute.from_mask(mask: u32) -> AudioRoute {
+    if mask == AUDIO_ROUTE_EARPIECE_BIT {
+        .Earpiece
+    } else if mask == AUDIO_ROUTE_BLUETOOTH_BIT {
+        .Bluetooth
+    } else if mask == AUDIO_ROUTE_WIRED_HEADSET_BIT {
+        .WiredHeadset
+    } else if mask == AUDIO_ROUTE_SPEAKER_BIT {
+        .Speaker
+    } else if mask == AUDIO_ROUTE_STREAMING_BIT {
+        .Streaming
+    } else {
+        .Unknown
+    }
+}
+
+/// Capability service for OS audio focus and device routing.
+pub service Audio {
+    /// Requests OS audio focus for playback or voice communication.
+    fn request_focus(kind: AudioFocusKind) -> AudioFocusState fails { Error };
+    /// Releases previously acquired OS audio focus.
+    fn abandon_focus() fails { Error };
+    /// Enumerates connected OS audio devices.
+    fn list_devices() -> Vec<AudioDevice> fails { Error };
+    /// Returns the currently active output route.
+    fn active_route() -> AudioRoute fails { Error };
+    /// Switches the active audio output route (speaker, earpiece, Bluetooth, wired headset).
+    fn set_route(route: AudioRoute) fails { Error };
+}
+
+// ============================================================================
+// Offline in-memory test layer (`Audio.Memory` + `AudioControl`)
+// ============================================================================
+
+priv struct MemAudioState {
+    focus: AudioFocusState
+    route: AudioRoute
+    devices: Vec<AudioDevice>
+    forced_error: Option<Error>
+}
+
+priv fn empty_mem_audio() -> MemAudioState {
+    MemAudioState {
+        focus: .Released,
+        route: .Speaker,
+        devices: [
+            AudioDevice {
+                id: "default-speaker",
+                name: "Built-in Speaker",
+                kind: .BuiltInSpeaker,
+                is_output: true,
+                is_input: false,
+                is_active: true,
+            },
+        ],
+        forced_error: .None,
+    }
+}
+
+/// Test seeding and inspection control paired with `Audio.Memory`.
+pub shareable service AudioControl {
+    fn focus_state() -> AudioFocusState;
+    fn set_devices(devices: Vec<AudioDevice>);
+    fn set_active_route(route: AudioRoute);
+    fn set_error(err: Option<Error>);
+    fn reset();
+}
+
+/// Pure in-memory `Audio` layer for deterministic offline unit tests.
+pub layer Audio.Memory: Audio, AudioControl {
+    let state: std.sync.Shared<std.sync.Mutex<MemAudioState>> =
+        std.sync.Shared.new_mutex<MemAudioState>(empty_mem_audio())
+
+    fn request_focus(_kind: AudioFocusKind) -> AudioFocusState fails { Error } {
+        let res: Result<AudioFocusState, Error> = .Ok(.Failed)
+        std.sync.Shared.with_mutex<MemAudioState, ()>(state, |mut st: MemAudioState| {
+            if st.forced_error is .Some(err) {
+                res = .Err(err.clone())
+                return
+            }
+            st.focus = .Granted
+            res = .Ok(.Granted)
+        })
+        match res {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn abandon_focus() fails { Error } {
+        let err_out: Option<Error> = .None
+        std.sync.Shared.with_mutex<MemAudioState, ()>(state, |mut st: MemAudioState| {
+            if st.forced_error is .Some(err) {
+                err_out = .Some(err.clone())
+                return
+            }
+            st.focus = .Released
+        })
+        if err_out is .Some(e) {
+            fail e
+        }
+    }
+
+    fn list_devices() -> Vec<AudioDevice> fails { Error } {
+        let res: Result<Vec<AudioDevice>, Error> = .Ok(Vec.new<AudioDevice>())
+        std.sync.Shared.with_mutex<MemAudioState, ()>(state, |mut st: MemAudioState| {
+            if st.forced_error is .Some(err) {
+                res = .Err(err.clone())
+                return
+            }
+            let out: Vec<AudioDevice> = Vec.with_capacity(st.devices.len())
+            for d in st.devices {
+                out.push(d.clone())
+            }
+            res = .Ok(out)
+        })
+        match move res {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn active_route() -> AudioRoute fails { Error } {
+        let res: Result<AudioRoute, Error> = .Ok(.Unknown)
+        std.sync.Shared.with_mutex<MemAudioState, ()>(state, |mut st: MemAudioState| {
+            if st.forced_error is .Some(err) {
+                res = .Err(err.clone())
+                return
+            }
+            res = .Ok(st.route)
+        })
+        match res {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn set_route(route: AudioRoute) fails { Error } {
+        if route.to_mask() == 0u32 {
+            fail Error.InvalidArgument { detail: "cannot switch to Unknown audio route" }
+        }
+        let err_out: Option<Error> = .None
+        std.sync.Shared.with_mutex<MemAudioState, ()>(state, |mut st: MemAudioState| {
+            if st.forced_error is .Some(err) {
+                err_out = .Some(err.clone())
+                return
+            }
+            st.route = route
+        })
+        if err_out is .Some(e) {
+            fail e
+        }
+    }
+
+    fn focus_state() -> AudioFocusState {
+        let out: AudioFocusState = .Released
+        std.sync.Shared.with_mutex<MemAudioState, ()>(state, |mut st: MemAudioState| {
+            out = st.focus
+        })
+        out
+    }
+
+    fn set_devices(devices: Vec<AudioDevice>) {
+        std.sync.Shared.with_mutex<MemAudioState, ()>(state, |mut st: MemAudioState| {
+            st.devices = devices.clone()
+        })
+    }
+
+    fn set_active_route(route: AudioRoute) {
+        std.sync.Shared.with_mutex<MemAudioState, ()>(state, |mut st: MemAudioState| {
+            st.route = route
+        })
+    }
+
+    fn set_error(err: Option<Error>) {
+        std.sync.Shared.with_mutex<MemAudioState, ()>(state, |mut st: MemAudioState| {
+            st.forced_error = err.clone()
+        })
+    }
+
+    fn reset() {
+        std.sync.Shared.with_mutex<MemAudioState, ()>(state, |mut st: MemAudioState| {
+            st = empty_mem_audio()
+        })
+    }
+}

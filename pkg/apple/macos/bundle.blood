@@ -1,0 +1,25 @@
+/// Full macOS production bundle (`os.macos.Live`) wiring all 9 portable `os` services
+/// over `pkg/objc`, `os.apple`, `AppKit`, and CoreAudio.
+namespace os.macos
+
+pub const MACOS_ABI_VERSION: u8 = 1u8
+
+/// Exported ABI version symbol for verifying `macos-arm64` LLVM IR emission host-free on Linux.
+@export("blood_os_macos_abi_version")
+pub fn abi_version() -> u8 {
+    MACOS_ABI_VERSION
+}
+
+/// Full macOS bundle combining `os.apple` shared Darwin services with macOS-specific AppKit
+/// and CoreAudio layers.
+pub bundle Live = {
+    os.apple.KeystoreLive,
+    ClipboardLive,
+    os.apple.NotificationsLive,
+    SystemLive,
+    os.apple.BiometricsLive,
+    os.apple.ContactsLive,
+    AudioLive,
+    os.apple.LocationLive,
+    TelecomUnsupported,
+}

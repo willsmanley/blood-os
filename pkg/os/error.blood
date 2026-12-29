@@ -1,0 +1,350 @@
+/// Shared portable OS errors, validation helpers, and compact little-endian binary
+/// wire framing shared across `os`, `os.android`, and `os.linux`.
+namespace os
+
+/// Recoverable errors returned by cross-platform OS capability services.
+@derive(Eq, Show)
+pub enum Error {
+    /// Platform host bridge or foreground session has not been initialized / attached.
+    NotAttached,
+    /// The OS rejected the call because a runtime permission or entitlement is missing.
+    PermissionDenied { permission: str },
+    /// Hardware, API level, desktop portal, or system service is unavailable.
+    Unavailable { reason: str },
+    /// Caller passed an invalid argument (empty key alias, NUL byte, disallowed URL scheme, etc.).
+    InvalidArgument { detail: str },
+    /// Wire payload from a platform bridge could not be decoded cleanly.
+    Decode { offset: u64, detail: str },
+    /// The platform host raised an exception or returned a native OS error.
+    Host { code: i32, message: str },
+    /// The user dismissed a picker, prompt, or authentication dialog without completing it.
+    Cancelled,
+    /// Biometric or credential authentication failed or was locked out.
+    AuthFailed { reason: str },
+}
+
+/// Binary wire status codes shared across Blood, C23 native bridges, and platform shims.
+pub const STATUS_OK: i32 = 0i32
+pub const STATUS_NOT_ATTACHED: i32 = -1i32
+pub const STATUS_PERMISSION_DENIED: i32 = -2i32
+pub const STATUS_UNAVAILABLE: i32 = -3i32
+pub const STATUS_INVALID_ARG: i32 = -4i32
+pub const STATUS_CANCELLED: i32 = -5i32
+pub const STATUS_HOST_ERROR: i32 = -6i32
+pub const STATUS_AUTH_FAILED: i32 = -7i32
+pub const STATUS_MORE_DATA: i32 = 1i32
+pub const STATUS_EMPTY: i32 = 2i32
+
+/// Maximum single length-prefixed wire field accepted by the decoder (16 MiB).
+pub const MAX_WIRE_FIELD_BYTES: u64 = 16_777_216u64
+
+/// Maximum complete wire frame accepted by native bridges (16 MiB field + 64 KiB envelope/headers).
+pub const MAX_WIRE_FRAME_BYTES: u64 = 16_842_752u64
+
+/// Binary wire writer producing little-endian length-prefixed frames.
+pub struct WireWriter {
+    priv buf: std.bytes.Bytes
+}
+
+pub fn WireWriter.new() -> WireWriter {
+    WireWriter { buf: std.bytes.Bytes.new() }
+}
+
+pub fn WireWriter.with_capacity(cap: u64) -> WireWriter {
+    WireWriter { buf: std.bytes.Bytes.with_capacity(cap) }
+}
+
+pub fn WireWriter.push_u8(mut w: WireWriter, v: u8) {
+    w.buf.push_byte(v)
+}
+
+pub fn WireWriter.push_bool(mut w: WireWriter, v: bool) {
+    w.buf.push_byte(if v { 1u8 } else { 0u8 })
+}
+
+pub fn WireWriter.push_u32(mut w: WireWriter, v: u32) {
+    w.buf.push_u32_le(v)
+}
+
+pub fn WireWriter.push_i32(mut w: WireWriter, v: i32) {
+    w.buf.push_u32_le(v.to_u32())
+}
+
+pub fn WireWriter.push_u64(mut w: WireWriter, v: u64) {
+    w.buf.push_u64_le(v)
+}
+
+pub fn WireWriter.push_i64(mut w: WireWriter, v: i64) {
+    w.buf.push_u64_le(v.to_u64())
+}
+
+pub fn WireWriter.push_f64(mut w: WireWriter, v: f64) {
+    w.buf.push_u64_le(v.to_bits())
+}
+
+pub fn WireWriter.push_opt_f64(mut w: WireWriter, v: Option<f64>) {
+    match v {
+        .None => w.push_u8(0u8),
+        .Some(x) => {
+            w.push_u8(1u8)
+            w.push_f64(x)
+        },
+    }
+}
+
+pub fn WireWriter.push_bytes(mut w: WireWriter, data: [u8]) fails { Error } {
+    if data.len() > MAX_WIRE_FIELD_BYTES {
+        fail Error.InvalidArgument { detail: "wire byte payload exceeds 16 MiB limit" }
+    }
+    w.buf.push_u32_le(data.len().to_u32())
+    w.buf.push_bytes(data)
+}
+
+pub fn WireWriter.push_str(mut w: WireWriter, text: str) fails { Error } {
+    w.push_bytes(text)?
+}
+
+pub fn WireWriter.push_opt_str(mut w: WireWriter, text: Option<str>) fails { Error } {
+    match text {
+        .None => w.push_u8(0u8),
+        .Some(s) => {
+            w.push_u8(1u8)
+            w.push_str(s)?
+        },
+    }
+}
+
+pub fn WireWriter.push_opt_bytes(mut w: WireWriter, data: Option<Vec<u8>>) fails { Error } {
+    match data {
+        .None => w.push_u8(0u8),
+        .Some(b) => {
+            w.push_u8(1u8)
+            w.push_bytes(b.view_of())?
+        },
+    }
+}
+
+pub fn WireWriter.into_vec(move w: WireWriter) -> Vec<u8> {
+    let WireWriter { buf } = move w
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Cursor decoding little-endian length-prefixed frames from a borrowed `[u8]`.
+@derive(Copy)
+pub struct WireReader {
+    priv src: [u8]
+    priv pos: u64
+}
+
+pub fn WireReader.new(src: [u8]) -> WireReader from src {
+    WireReader { src, pos: 0u64 }
+}
+
+pub fn WireReader.pos(r: WireReader) -> u64 {
+    r.pos
+}
+
+pub fn WireReader.remaining(r: WireReader) -> u64 {
+    r.src.len() - r.pos
+}
+
+pub fn WireReader.read_u8(mut r: WireReader) -> u8 fails { Error } {
+    if r.pos >= r.src.len() {
+        fail Error.Decode { offset: r.pos, detail: "unexpected end of wire payload (u8)" }
+    }
+    let v = r.src[r.pos]
+    r.pos += 1u64
+    v
+}
+
+pub fn WireReader.read_bool(mut r: WireReader) -> bool fails { Error } {
+    let at = r.pos
+    let b = r.read_u8()?
+    if b == 0u8 {
+        false
+    } else if b == 1u8 {
+        true
+    } else {
+        fail Error.Decode { offset: at, detail: "invalid boolean tag" }
+    }
+}
+
+pub fn WireReader.read_u32_le(mut r: WireReader) -> u32 fails { Error } {
+    if r.remaining() < 4u64 {
+        fail Error.Decode { offset: r.pos, detail: "unexpected end of wire payload (u32)" }
+    }
+    let v = std.bytes.load_u32_le(r.src, r.pos)
+    r.pos += 4u64
+    v
+}
+
+pub fn WireReader.read_i32(mut r: WireReader) -> i32 fails { Error } {
+    r.read_u32_le()?.to_i32()
+}
+
+pub fn WireReader.read_u64_le(mut r: WireReader) -> u64 fails { Error } {
+    if r.remaining() < 8u64 {
+        fail Error.Decode { offset: r.pos, detail: "unexpected end of wire payload (u64)" }
+    }
+    let v = std.bytes.load_u64_le(r.src, r.pos)
+    r.pos += 8u64
+    v
+}
+
+pub fn WireReader.read_i64(mut r: WireReader) -> i64 fails { Error } {
+    r.read_u64_le()?.to_i64()
+}
+
+pub fn WireReader.read_f64(mut r: WireReader) -> f64 fails { Error } {
+    std.f64.from_bits(r.read_u64_le()?)
+}
+
+pub fn WireReader.read_opt_f64(mut r: WireReader) -> Option<f64> fails { Error } {
+    let present = r.read_bool()?
+    if present {
+        .Some(r.read_f64()?)
+    } else {
+        .None
+    }
+}
+
+pub fn WireReader.read_bytes(mut r: WireReader) -> Vec<u8> fails { Error } {
+    let len_at = r.pos
+    let n = r.read_u32_le()?.to_u64()
+    if n > MAX_WIRE_FIELD_BYTES || n > r.remaining() {
+        fail Error.Decode { offset: len_at, detail: "length-prefixed byte field out of bounds" }
+    }
+    let out: Vec<u8> = Vec.with_capacity(n)
+    out.push_bytes(r.src[r.pos..r.pos + n])
+    r.pos += n
+    out
+}
+
+pub fn WireReader.read_str(mut r: WireReader) -> str fails { Error } {
+    let len_at = r.pos
+    let n = r.read_u32_le()?.to_u64()
+    if n > MAX_WIRE_FIELD_BYTES || n > r.remaining() {
+        fail Error.Decode { offset: len_at, detail: "length-prefixed string field out of bounds" }
+    }
+    let slice = r.src[r.pos..r.pos + n]
+    let text = try {
+        std.text.from_utf8_slice(slice)?
+    } catch {
+        std.Malformed { .. } => fail Error.Decode { offset: r.pos, detail: "invalid UTF-8 in wire string" },
+    }
+    r.pos += n
+    text
+}
+
+pub fn WireReader.read_opt_str(mut r: WireReader) -> Option<str> fails { Error } {
+    let present = r.read_bool()?
+    if present {
+        .Some(r.read_str()?)
+    } else {
+        .None
+    }
+}
+
+pub fn WireReader.read_opt_bytes(mut r: WireReader) -> Option<Vec<u8>> fails { Error } {
+    let present = r.read_bool()?
+    if present {
+        .Some(r.read_bytes()?)
+    } else {
+        .None
+    }
+}
+
+pub fn WireReader.finish(r: WireReader) fails { Error } {
+    if r.pos != r.src.len() {
+        fail Error.Decode { offset: r.pos, detail: "trailing bytes at end of wire frame" }
+    }
+}
+
+/// Encodes a single boolean response frame.
+pub fn encode_bool_resp(v: bool) -> Vec<u8> {
+    let w = WireWriter.with_capacity(1u64)
+    w.push_bool(v)
+    w.into_vec()
+}
+
+/// Decodes a single boolean response frame.
+pub fn decode_bool_resp(data: [u8]) -> bool fails { Error } {
+    let r = WireReader.new(data)
+    let v = r.read_bool()?
+    r.finish()?
+    v
+}
+
+/// Validates that a string contains no embedded NUL byte.
+pub fn validate_no_nul(text: str, label: str) fails { Error } {
+    let n = text.len()
+    if std.bytes.find_byte(text, 0u64, n, 0u8) < n {
+        fail Error.InvalidArgument { detail: "$label contains an embedded NUL byte" }
+    }
+}
+
+priv fn ascii_lower_prefix(s: str, end: u64) -> str fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(end)
+    for i in 0u64..end {
+        let b = s.byte(i)
+        if b >= 0x80u8 {
+            fail Error.InvalidArgument { detail: "url scheme must be ASCII" }
+        }
+        out.push_byte(std.text.ascii_lower(b))
+    }
+    try {
+        std.bytes.Bytes.into_str(move out)?
+    } catch {
+        std.Malformed { .. } => fail Error.InvalidArgument { detail: "url scheme must be valid UTF-8" },
+    }
+}
+
+/// Validates that `url` uses an allowed external scheme (`http`, `https`, `mailto`, `tel`, `geo`, `sms`).
+/// Rejects `file:`, `content:`, `intent:`, `javascript:`, and schemeless strings across all platforms.
+pub fn validate_open_url(url: str) fails { Error } {
+    if url.is_empty() {
+        fail Error.InvalidArgument { detail: "url cannot be empty" }
+    }
+    validate_no_nul(url, "url")?
+    let colon = std.bytes.find_byte(url, 0u64, url.len(), ':')
+    if colon == 0u64 || colon >= url.len() {
+        fail Error.InvalidArgument { detail: "url must include an allowed scheme" }
+    }
+    let scheme = ascii_lower_prefix(url, colon)?
+    let allowed = scheme == "http"
+        || scheme == "https"
+        || scheme == "mailto"
+        || scheme == "tel"
+        || scheme == "geo"
+        || scheme == "sms"
+    if !allowed {
+        fail Error.InvalidArgument { detail: "unsupported URL scheme: $scheme" }
+    }
+}
+
+/// Maps a native bridge status code + optional UTF-8 error message into a typed `Error`.
+pub fn error_from_status(status: i32, payload: [u8]) -> Error {
+    let msg = if payload.len() == 0u64 {
+        ""
+    } else {
+        std.text.from_utf8_lossy(payload)
+    }
+    if status == STATUS_NOT_ATTACHED {
+        Error.NotAttached
+    } else if status == STATUS_PERMISSION_DENIED {
+        Error.PermissionDenied { permission: msg }
+    } else if status == STATUS_UNAVAILABLE {
+        Error.Unavailable { reason: if msg.is_empty() { "service unavailable" } else { msg } }
+    } else if status == STATUS_INVALID_ARG {
+        Error.InvalidArgument { detail: if msg.is_empty() { "invalid argument" } else { msg } }
+    } else if status == STATUS_CANCELLED {
+        Error.Cancelled
+    } else if status == STATUS_AUTH_FAILED {
+        Error.AuthFailed { reason: if msg.is_empty() { "authentication failed" } else { msg } }
+    } else {
+        Error.Host {
+            code: status,
+            message: if msg.is_empty() { "platform host error" } else { msg },
+        }
+    }
+}

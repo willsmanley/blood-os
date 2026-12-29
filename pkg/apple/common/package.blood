@@ -1,0 +1,85 @@
+/// `os.apple`: Shared Apple Darwin Objective-C bindings (`Foundation`, `Security` Keychain,
+/// `UserNotifications`, `LocalAuthentication`, `Contacts`, `CoreLocation`) built on Blood's
+/// `pkg/objc`. Consumed by both `os.ios` and `os.macos`.
+Package {
+    name: "os.apple"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "os" }
+        Dep { name: "objc", source: .Blood, allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "NSString",
+            "NSData",
+            "NSURL",
+            "NSMutableDictionary",
+            "NSMutableArray",
+            "NSNumber",
+            "NSUUID",
+            "stringWithUTF8String:",
+            "UTF8String",
+            "dataWithBytes:length:",
+            "bytes",
+            "length",
+            "URLWithString:",
+            "dictionary",
+            "setObject:forKey:",
+            "array",
+            "addObject:",
+            "count",
+            "objectAtIndex:",
+            "numberWithBool:",
+            "UUIDString",
+            "CFRelease",
+            "CFDataGetLength",
+            "CFDataGetBytes",
+            "SecItemCopyMatching",
+            "SecItemAdd",
+            "SecItemUpdate",
+            "SecItemDelete",
+            "UNUserNotificationCenter",
+            "UNMutableNotificationContent",
+            "UNNotificationRequest",
+            "currentNotificationCenter",
+            "setTitle:",
+            "setBody:",
+            "setThreadIdentifier:",
+            "setCategoryIdentifier:",
+            "requestWithIdentifier:content:trigger:",
+            "addNotificationRequest:withCompletionHandler:",
+            "removeDeliveredNotificationsWithIdentifiers:",
+            "removePendingNotificationRequestsWithIdentifiers:",
+            "removeAllDeliveredNotifications",
+            "removeAllPendingNotificationRequests",
+            "LAContext",
+            "canEvaluatePolicy:error:",
+            "evaluatePolicy:localizedReason:reply:",
+            "CNContactStore",
+            "authorizationStatusForEntityType:",
+            "CLLocationManager",
+            "authorizationStatus",
+            "accuracyAuthorization",
+            "location",
+            "coordinate",
+            "horizontalAccuracy",
+            "altitude",
+            "timestamp",
+            "timeIntervalSince1970",
+            "new",
+        ]
+        macos: Link {
+            frameworks: [
+                "Foundation",
+                "CoreFoundation",
+                "Security",
+                "UserNotifications",
+                "LocalAuthentication",
+                "Contacts",
+                "CoreLocation",
+            ]
+        }
+    }
+}

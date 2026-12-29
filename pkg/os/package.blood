@@ -1,0 +1,11 @@
+/// `os`: portable, capability-scoped OS service traits, typed domain models,
+/// binary wire framing, URL validation, and deterministic in-memory `Memory` test layers
+/// across 9 core OS surfaces (Keystore, Clipboard, Notifications, System, Biometrics,
+/// Contacts, Audio, Location, Telecom). Pure Blood with `caps: []` and zero FFI.
+Package {
+    name: "os"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: []
+}

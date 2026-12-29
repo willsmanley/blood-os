@@ -1,0 +1,28 @@
+/// Offline unit tests for `os.macos` (runnable on Linux host without an Apple Xcode SDK).
+namespace os.macos.tests
+
+test "macOS AppKit haptic pattern and CoreAudio transport mappings" {
+    assert os.macos.macos_haptic_pattern(.Click) == os.macos.NS_HAPTIC_ALIGNMENT
+    assert os.macos.macos_haptic_pattern(.Confirm) == os.macos.NS_HAPTIC_LEVEL_CHANGE
+    assert os.macos.macos_haptic_pattern(.HeavyClick) == os.macos.NS_HAPTIC_GENERIC
+
+    assert os.macos.coreaudio_transport_to_kind(os.macos.COREAUDIO_TRANSPORT_BUILTIN) == .BuiltInSpeaker
+    assert os.macos.coreaudio_transport_to_kind(os.macos.COREAUDIO_TRANSPORT_USB) == .UsbAudio
+    assert os.macos.coreaudio_transport_to_kind(os.macos.COREAUDIO_TRANSPORT_BLUETOOTH) == .BluetoothA2dp
+    assert os.macos.coreaudio_transport_to_kind(os.macos.COREAUDIO_TRANSPORT_BT_LE) == .BluetoothLe
+    assert os.macos.coreaudio_transport_to_kind(os.macos.COREAUDIO_TRANSPORT_HDMI) == .Hdmi
+    assert os.macos.coreaudio_transport_to_kind(0u32) == .Unknown
+}
+
+test "macOS AudioLive focus and TelecomUnsupported behave cleanly offline" {
+    provide { os.macos.AudioLive, os.macos.TelecomUnsupported } {
+        assert os.Audio.request_focus(.Gain)? == .Granted
+        os.Audio.abandon_focus()?
+        assert (try { os.Audio.set_route(.Unknown)? }) is .Err(.InvalidArgument { .. })
+        assert (try { os.Audio.list_devices()? }) is .Err(.Unavailable { .. })
+
+        assert !os.Telecom.is_default_dialer()?
+        assert (try { os.Telecom.active_calls()? }) is .Err(.Unavailable { .. })
+    }
+    assert os.macos.abi_version() == os.macos.MACOS_ABI_VERSION
+}

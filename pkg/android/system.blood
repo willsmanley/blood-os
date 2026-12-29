@@ -1,0 +1,243 @@
+/// Android System wire codecs and `SystemLive` implementation of `os.System`
+/// (haptics, share sheet, URL launch, photo picker, SAF file picker, and runtime permissions).
+namespace os.android
+
+pub const OP_SYS_HAPTIC: u32 = 0x0401u32
+pub const OP_SYS_SHARE: u32 = 0x0402u32
+pub const OP_SYS_OPEN_URL: u32 = 0x0403u32
+pub const OP_SYS_PICK_PHOTO: u32 = 0x0404u32
+pub const OP_SYS_CHECK_PERMISSION: u32 = 0x0405u32
+pub const OP_SYS_REQUEST_PERMISSIONS: u32 = 0x0406u32
+pub const OP_SYS_PICK_FILE: u32 = 0x0407u32
+
+pub fn encode_haptic_req(effect: os.HapticEffect) -> Vec<u8> {
+    let w = os.WireWriter.with_capacity(1u64)
+    w.push_u8(effect.to_tag())
+    w.into_vec()
+}
+
+pub fn encode_share_req(payload: os.SharePayload) -> Vec<u8> fails { os.Error } {
+    if payload.text.is_empty() {
+        fail os.Error.InvalidArgument { detail: "share payload text cannot be empty" }
+    }
+    if payload.mime_type.is_empty() {
+        fail os.Error.InvalidArgument { detail: "share payload mime_type cannot be empty" }
+    }
+    let w = os.WireWriter.with_capacity(payload.text.len() + 64u64)
+    w.push_str(payload.title)?
+    w.push_str(payload.text)?
+    w.push_str(payload.mime_type)?
+    w.push_str(payload.subject)?
+    w.into_vec()
+}
+
+pub fn encode_open_url_req(url: str) -> Vec<u8> fails { os.Error } {
+    os.validate_open_url(url)?
+    let w = os.WireWriter.with_capacity(url.len() + 4u64)
+    w.push_str(url)?
+    w.into_vec()
+}
+
+pub fn encode_photo_pick_req(options: os.PhotoPickOptions) -> Vec<u8> {
+    let w = os.WireWriter.with_capacity(5u64)
+    w.push_u32(options.max_bytes)
+    w.push_bool(options.include_bytes)
+    w.into_vec()
+}
+
+pub fn encode_picked_photo(photo: Option<os.PickedPhoto>) -> Vec<u8> fails { os.Error } {
+    let w = os.WireWriter.new()
+    match photo {
+        .None => w.push_bool(false),
+        .Some(p) => {
+            w.push_bool(true)
+            w.push_str(p.uri)?
+            w.push_str(p.mime_type)?
+            w.push_str(p.display_name)?
+            w.push_bytes(p.bytes.view_of())?
+        },
+    }
+    w.into_vec()
+}
+
+pub fn decode_picked_photo(data: [u8]) -> Option<os.PickedPhoto> fails { os.Error } {
+    let r = os.WireReader.new(data)
+    let present = r.read_bool()?
+    if !present {
+        r.finish()?
+        return .None
+    }
+    let uri = r.read_str()?
+    let mime_type = r.read_str()?
+    let display_name = r.read_str()?
+    let bytes = r.read_bytes()?
+    r.finish()?
+    .Some(os.PickedPhoto { uri, mime_type, display_name, bytes })
+}
+
+pub fn encode_file_pick_req(options: os.FilePickOptions) -> Vec<u8> fails { os.Error } {
+    os.validate_no_nul(options.title, "file picker title")?
+    if options.mime_types.len() > 64u64 {
+        fail os.Error.InvalidArgument { detail: "too many file picker mime_types" }
+    }
+    let w = os.WireWriter.with_capacity(options.title.len() + 32u64)
+    w.push_str(options.title)?
+    w.push_u32(options.mime_types.len().to_u32())
+    for mt in options.mime_types {
+        if mt.is_empty() {
+            fail os.Error.InvalidArgument { detail: "mime_type entry cannot be empty" }
+        }
+        os.validate_no_nul(mt, "file picker mime_type")?
+        w.push_str(mt)?
+    }
+    w.push_u32(options.max_bytes)
+    w.push_bool(options.include_bytes)
+    w.into_vec()
+}
+
+pub fn encode_picked_file(file: Option<os.PickedFile>) -> Vec<u8> fails { os.Error } {
+    let w = os.WireWriter.new()
+    match file {
+        .None => w.push_bool(false),
+        .Some(f) => {
+            w.push_bool(true)
+            w.push_str(f.uri)?
+            w.push_str(f.mime_type)?
+            w.push_str(f.display_name)?
+            w.push_u64(f.size_bytes)
+            w.push_bytes(f.bytes.view_of())?
+        },
+    }
+    w.into_vec()
+}
+
+pub fn decode_picked_file(data: [u8]) -> Option<os.PickedFile> fails { os.Error } {
+    let r = os.WireReader.new(data)
+    let present = r.read_bool()?
+    if !present {
+        r.finish()?
+        return .None
+    }
+    let uri = r.read_str()?
+    let mime_type = r.read_str()?
+    let display_name = r.read_str()?
+    let size_bytes = r.read_u64_le()?
+    let bytes = r.read_bytes()?
+    r.finish()?
+    .Some(os.PickedFile { uri, mime_type, display_name, size_bytes, bytes })
+}
+
+pub fn encode_check_permission_req(permission: str) -> Vec<u8> fails { os.Error } {
+    if permission.is_empty() {
+        fail os.Error.InvalidArgument { detail: "permission name cannot be empty" }
+    }
+    os.validate_no_nul(permission, "permission")?
+    let w = os.WireWriter.with_capacity(permission.len() + 4u64)
+    w.push_str(permission)?
+    w.into_vec()
+}
+
+pub fn decode_permission_status_resp(data: [u8]) -> os.PermissionStatus fails { os.Error } {
+    let r = os.WireReader.new(data)
+    let off = r.pos()
+    let status = os.PermissionStatus.from_tag(r.read_u8()?, off)?
+    r.finish()?
+    status
+}
+
+pub fn encode_request_permissions_req(request_code: i32, permissions: [str]) -> Vec<u8> fails { os.Error } {
+    if permissions.len() == 0u64 {
+        fail os.Error.InvalidArgument { detail: "permissions list cannot be empty" }
+    }
+    let w = os.WireWriter.with_capacity(64u64)
+    w.push_i32(request_code)
+    w.push_u32(permissions.len().to_u32())
+    for perm in permissions {
+        if perm.is_empty() {
+            fail os.Error.InvalidArgument { detail: "permission entry cannot be empty" }
+        }
+        os.validate_no_nul(perm, "permission")?
+        w.push_str(perm)?
+    }
+    w.into_vec()
+}
+
+pub fn encode_permission_batch(batch: os.PermissionBatch) -> Vec<u8> fails { os.Error } {
+    let w = os.WireWriter.with_capacity(64u64)
+    w.push_i32(batch.request_code)
+    w.push_u32(batch.results.len().to_u32())
+    for item in batch.results {
+        w.push_str(item.permission)?
+        w.push_u8(item.status.to_tag())
+    }
+    w.into_vec()
+}
+
+pub fn decode_permission_batch(data: [u8]) -> os.PermissionBatch fails { os.Error } {
+    let r = os.WireReader.new(data)
+    let request_code = r.read_i32()?
+    let count = r.read_u32_le()?.to_u64()
+    if count > 256u64 {
+        fail os.Error.Decode { offset: r.pos(), detail: "too many permission entries" }
+    }
+    let results: Vec<os.PermissionGrant> = Vec.with_capacity(count)
+    for _ in 0u64..count {
+        let permission = r.read_str()?
+        let off = r.pos()
+        let status = os.PermissionStatus.from_tag(r.read_u8()?, off)?
+        results.push(os.PermissionGrant { permission, status })
+    }
+    r.finish()?
+    os.PermissionBatch { request_code, results }
+}
+
+/// Production `os.System` layer backed by `Bridge` (`AndroidSystem.java`).
+pub layer SystemLive: os.System needs { Bridge } {
+    fn haptic(effect: os.HapticEffect) fails { os.Error } {
+        let req = encode_haptic_req(effect)
+        let resp = Bridge.call(OP_SYS_HAPTIC, req.view_of())?
+        if resp.len() != 0u64 {
+            fail os.Error.Decode { offset: 0u64, detail: "unexpected payload on haptic" }
+        }
+    }
+
+    fn share(payload: os.SharePayload) fails { os.Error } {
+        let req = encode_share_req(payload)?
+        let resp = Bridge.call(OP_SYS_SHARE, req.view_of())?
+        if resp.len() != 0u64 {
+            fail os.Error.Decode { offset: 0u64, detail: "unexpected payload on share" }
+        }
+    }
+
+    fn open_url(url: str) fails { os.Error } {
+        let req = encode_open_url_req(url)?
+        let resp = Bridge.call(OP_SYS_OPEN_URL, req.view_of())?
+        if resp.len() != 0u64 {
+            fail os.Error.Decode { offset: 0u64, detail: "unexpected payload on open_url" }
+        }
+    }
+
+    fn pick_photo(options: os.PhotoPickOptions) -> Option<os.PickedPhoto> fails { os.Error } {
+        let req = encode_photo_pick_req(options)
+        let resp = Bridge.call(OP_SYS_PICK_PHOTO, req.view_of())?
+        decode_picked_photo(resp.view_of())?
+    }
+
+    fn pick_file(options: os.FilePickOptions) -> Option<os.PickedFile> fails { os.Error } {
+        let req = encode_file_pick_req(options)?
+        let resp = Bridge.call(OP_SYS_PICK_FILE, req.view_of())?
+        decode_picked_file(resp.view_of())?
+    }
+
+    fn check_permission(permission: str) -> os.PermissionStatus fails { os.Error } {
+        let req = encode_check_permission_req(permission)?
+        let resp = Bridge.call(OP_SYS_CHECK_PERMISSION, req.view_of())?
+        decode_permission_status_resp(resp.view_of())?
+    }
+
+    fn request_permissions(request_code: i32, permissions: [str]) -> os.PermissionBatch fails { os.Error } {
+        let req = encode_request_permissions_req(request_code, permissions)?
+        let resp = Bridge.call(OP_SYS_REQUEST_PERMISSIONS, req.view_of())?
+        decode_permission_batch(resp.view_of())?
+    }
+}

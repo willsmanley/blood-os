@@ -1,0 +1,414 @@
+/// Optional portable call-control service (`Telecom`): Android `InCallService` and iOS `CallKit`.
+namespace os
+
+/// Call lifecycle states (wire tags align with Android `android.telecom.Call.STATE_*`).
+@derive(Copy, Eq, Show)
+pub enum CallState {
+    New,
+    Dialing,
+    Ringing,
+    Holding,
+    Active,
+    Disconnected,
+    Connecting,
+    Disconnecting,
+    SelectPhoneAccount,
+    SimulateRinging,
+    AudioProcessing,
+    Unknown,
+}
+
+pub fn CallState.to_tag(state: CallState) -> u8 {
+    match state {
+        .New => 0u8,
+        .Dialing => 1u8,
+        .Ringing => 2u8,
+        .Holding => 3u8,
+        .Active => 4u8,
+        .Disconnected => 7u8,
+        .SelectPhoneAccount => 8u8,
+        .Connecting => 9u8,
+        .Disconnecting => 10u8,
+        .AudioProcessing => 12u8,
+        .SimulateRinging => 13u8,
+        .Unknown => 255u8,
+    }
+}
+
+pub fn CallState.from_tag(tag: u8) -> CallState {
+    if tag == 0u8 {
+        .New
+    } else if tag == 1u8 {
+        .Dialing
+    } else if tag == 2u8 {
+        .Ringing
+    } else if tag == 3u8 {
+        .Holding
+    } else if tag == 4u8 {
+        .Active
+    } else if tag == 7u8 {
+        .Disconnected
+    } else if tag == 8u8 {
+        .SelectPhoneAccount
+    } else if tag == 9u8 {
+        .Connecting
+    } else if tag == 10u8 {
+        .Disconnecting
+    } else if tag == 12u8 {
+        .AudioProcessing
+    } else if tag == 13u8 {
+        .SimulateRinging
+    } else {
+        .Unknown
+    }
+}
+
+/// Direction of a Telecom call.
+@derive(Copy, Eq, Show)
+pub enum CallDirection {
+    Incoming,
+    Outgoing,
+    Unknown,
+}
+
+pub fn CallDirection.to_tag(dir: CallDirection) -> u8 {
+    match dir {
+        .Incoming => 0u8,
+        .Outgoing => 1u8,
+        .Unknown => 2u8,
+    }
+}
+
+pub fn CallDirection.from_tag(tag: u8) -> CallDirection {
+    if tag == 0u8 {
+        .Incoming
+    } else if tag == 1u8 {
+        .Outgoing
+    } else {
+        .Unknown
+    }
+}
+
+/// Capability flags advertised for an active call.
+@derive(Copy, Eq, Show)
+pub struct CallCapabilities {
+    pub can_hold: bool = false
+    pub can_mute: bool = false
+    pub can_merge: bool = false
+    pub can_swap: bool = false
+    pub can_separate: bool = false
+}
+
+/// Snapshot of a single managed voice call.
+@derive(Eq, Show)
+pub struct CallInfo {
+    pub call_id: str
+    pub handle: str
+    pub caller_display_name: str
+    pub state: CallState
+    pub direction: CallDirection
+    pub connect_time_ms: i64
+    pub is_conference: bool
+    pub capabilities: CallCapabilities
+}
+
+/// Current Telecom call audio state.
+@derive(Copy, Eq, Show)
+pub struct CallAudioState {
+    pub muted: bool = false
+    pub active_route: AudioRoute = .Earpiece
+    pub supported_routes_mask: u32 = AUDIO_ROUTE_DEFAULT_MASK
+}
+
+/// Returns `true` if `route` is present in `audio.supported_routes_mask`.
+pub fn CallAudioState.supports(audio: CallAudioState, route: AudioRoute) -> bool {
+    let bit = route.to_mask()
+    bit != 0u32 && (audio.supported_routes_mask & bit) != 0u32
+}
+
+/// Control commands dispatched to an active call.
+@derive(Copy, Eq, Show)
+pub enum CallCommand {
+    Answer,
+    Reject,
+    Disconnect,
+    Hold,
+    Unhold,
+    Merge,
+    Swap,
+    PlayDtmf { tone: u8 },
+    StopDtmf,
+}
+
+/// Recorded command sent to `Telecom.Memory`.
+@derive(Eq, Show)
+pub struct SentCallCommand {
+    pub call_id: str
+    pub command: CallCommand
+}
+
+/// Validates a DTMF tone ASCII character (`0-9`, `*`, `#`, `A-D`).
+pub fn validate_dtmf_tone(tone: u8) fails { Error } {
+    let ok = (tone >= '0' && tone <= '9')
+        || tone == '*'
+        || tone == '#'
+        || (tone >= 'A' && tone <= 'D')
+    if !ok {
+        fail Error.InvalidArgument { detail: "DTMF tone must be 0-9, *, #, or A-D" }
+    }
+}
+
+/// Capability service for OS call control (`InCallService` on Android, `CallKit` on iOS).
+pub service Telecom {
+    /// Returns snapshots of all currently active calls.
+    fn active_calls() -> Vec<CallInfo> fails { Error };
+    /// Executes a command (`Answer`, `Hold`, `PlayDtmf`, `Merge`, etc.) on `call_id`.
+    fn send_command(call_id: str, command: CallCommand) fails { Error };
+    /// Toggles microphone mute for the active call session.
+    fn set_muted(muted: bool) fails { Error };
+    /// Switches the active call audio route (earpiece, speaker, Bluetooth, wired headset).
+    fn set_audio_route(route: AudioRoute) fails { Error };
+    /// Returns the current mute and audio route state.
+    fn audio_state() -> CallAudioState fails { Error };
+    /// Returns `true` when this app holds the OS default-dialer / call-controller role.
+    fn is_default_dialer() -> bool fails { Error };
+    /// Prompts the user to set this app as the default dialer where supported.
+    fn request_default_dialer() -> bool fails { Error };
+}
+
+// ============================================================================
+// Offline in-memory test layer (`Telecom.Memory` + `TelecomControl`)
+// ============================================================================
+
+priv struct MemTelecomState {
+    calls: Vec<CallInfo>
+    audio: CallAudioState
+    default_dialer: bool
+    commands: Vec<SentCallCommand>
+    forced_error: Option<Error>
+}
+
+priv fn empty_mem_telecom() -> MemTelecomState {
+    MemTelecomState {
+        calls: Vec.new<CallInfo>(),
+        audio: CallAudioState {},
+        default_dialer: false,
+        commands: Vec.new<SentCallCommand>(),
+        forced_error: .None,
+    }
+}
+
+/// Test seeding and inspection control paired with `Telecom.Memory`.
+pub shareable service TelecomControl {
+    fn upsert_call(info: CallInfo);
+    fn remove_call(call_id: str);
+    fn set_default_dialer(enabled: bool);
+    fn set_supported_routes(mask: u32);
+    fn sent_commands() -> Vec<SentCallCommand>;
+    fn set_error(err: Option<Error>);
+    fn reset();
+}
+
+/// Pure in-memory `Telecom` layer for deterministic offline unit tests.
+pub layer Telecom.Memory: Telecom, TelecomControl {
+    let state: std.sync.Shared<std.sync.Mutex<MemTelecomState>> =
+        std.sync.Shared.new_mutex<MemTelecomState>(empty_mem_telecom())
+
+    fn active_calls() -> Vec<CallInfo> fails { Error } {
+        let result: Result<Vec<CallInfo>, Error> = .Ok(Vec.new<CallInfo>())
+        std.sync.Shared.with_mutex<MemTelecomState, ()>(state, |mut st: MemTelecomState| {
+            if st.forced_error is .Some(err) {
+                result = .Err(err.clone())
+                return
+            }
+            let out: Vec<CallInfo> = Vec.with_capacity(st.calls.len())
+            for c in st.calls {
+                out.push(c.clone())
+            }
+            result = .Ok(out)
+        })
+        match move result {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn send_command(call_id: str, command: CallCommand) fails { Error } {
+        if call_id.is_empty() {
+            fail Error.InvalidArgument { detail: "call_id cannot be empty" }
+        }
+        validate_no_nul(call_id, "call_id")?
+        if command is .PlayDtmf { tone } {
+            validate_dtmf_tone(tone)?
+        }
+        let err_out: Option<Error> = .None
+        std.sync.Shared.with_mutex<MemTelecomState, ()>(state, |mut st: MemTelecomState| {
+            if st.forced_error is .Some(err) {
+                err_out = .Some(err.clone())
+                return
+            }
+            let found = false
+            for c in mut st.calls {
+                if c.call_id == call_id {
+                    found = true
+                    match command {
+                        .Answer => { c.state = .Active },
+                        .Reject | .Disconnect => { c.state = .Disconnected },
+                        .Hold => { c.state = .Holding },
+                        .Unhold => { c.state = .Active },
+                        .Merge | .Swap | .PlayDtmf { .. } | .StopDtmf => {},
+                    }
+                }
+            }
+            if !found {
+                err_out = .Some(Error.InvalidArgument { detail: "unknown call_id" })
+                return
+            }
+            st.commands.push(SentCallCommand { call_id: call_id.clone(), command })
+        })
+        if err_out is .Some(e) {
+            fail e
+        }
+    }
+
+    fn set_muted(muted: bool) fails { Error } {
+        let err_out: Option<Error> = .None
+        std.sync.Shared.with_mutex<MemTelecomState, ()>(state, |mut st: MemTelecomState| {
+            if st.forced_error is .Some(err) {
+                err_out = .Some(err.clone())
+                return
+            }
+            st.audio.muted = muted
+        })
+        if err_out is .Some(e) {
+            fail e
+        }
+    }
+
+    fn set_audio_route(route: AudioRoute) fails { Error } {
+        let mask = route.to_mask()
+        if mask == 0u32 {
+            fail Error.InvalidArgument { detail: "cannot switch to Unknown audio route" }
+        }
+        let err_out: Option<Error> = .None
+        std.sync.Shared.with_mutex<MemTelecomState, ()>(state, |mut st: MemTelecomState| {
+            if st.forced_error is .Some(err) {
+                err_out = .Some(err.clone())
+                return
+            }
+            if (st.audio.supported_routes_mask & mask) == 0u32 {
+                err_out = .Some(Error.Unavailable { reason: "audio route not supported" })
+                return
+            }
+            st.audio.active_route = route
+        })
+        if err_out is .Some(e) {
+            fail e
+        }
+    }
+
+    fn audio_state() -> CallAudioState fails { Error } {
+        let result: Result<CallAudioState, Error> = .Ok(CallAudioState {})
+        std.sync.Shared.with_mutex<MemTelecomState, ()>(state, |mut st: MemTelecomState| {
+            if st.forced_error is .Some(err) {
+                result = .Err(err.clone())
+                return
+            }
+            result = .Ok(st.audio)
+        })
+        match result {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn is_default_dialer() -> bool fails { Error } {
+        let result: Result<bool, Error> = .Ok(false)
+        std.sync.Shared.with_mutex<MemTelecomState, ()>(state, |mut st: MemTelecomState| {
+            if st.forced_error is .Some(err) {
+                result = .Err(err.clone())
+                return
+            }
+            result = .Ok(st.default_dialer)
+        })
+        match result {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn request_default_dialer() -> bool fails { Error } {
+        let result: Result<bool, Error> = .Ok(false)
+        std.sync.Shared.with_mutex<MemTelecomState, ()>(state, |mut st: MemTelecomState| {
+            if st.forced_error is .Some(err) {
+                result = .Err(err.clone())
+                return
+            }
+            st.default_dialer = true
+            result = .Ok(true)
+        })
+        match result {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn upsert_call(info: CallInfo) {
+        std.sync.Shared.with_mutex<MemTelecomState, ()>(state, |mut st: MemTelecomState| {
+            let next: Vec<CallInfo> = Vec.with_capacity(st.calls.len() + 1u64)
+            for c in st.calls {
+                if c.call_id != info.call_id {
+                    next.push(c.clone())
+                }
+            }
+            next.push(info.clone())
+            st.calls = next
+        })
+    }
+
+    fn remove_call(call_id: str) {
+        std.sync.Shared.with_mutex<MemTelecomState, ()>(state, |mut st: MemTelecomState| {
+            let next: Vec<CallInfo> = Vec.with_capacity(st.calls.len())
+            for c in st.calls {
+                if c.call_id != call_id {
+                    next.push(c.clone())
+                }
+            }
+            st.calls = next
+        })
+    }
+
+    fn set_default_dialer(enabled: bool) {
+        std.sync.Shared.with_mutex<MemTelecomState, ()>(state, |mut st: MemTelecomState| {
+            st.default_dialer = enabled
+        })
+    }
+
+    fn set_supported_routes(mask: u32) {
+        std.sync.Shared.with_mutex<MemTelecomState, ()>(state, |mut st: MemTelecomState| {
+            st.audio.supported_routes_mask = mask
+        })
+    }
+
+    fn sent_commands() -> Vec<SentCallCommand> {
+        let out: Vec<SentCallCommand> = Vec.new<SentCallCommand>()
+        std.sync.Shared.with_mutex<MemTelecomState, ()>(state, |mut st: MemTelecomState| {
+            for cmd in st.commands {
+                out.push(cmd.clone())
+            }
+        })
+        out
+    }
+
+    fn set_error(err: Option<Error>) {
+        std.sync.Shared.with_mutex<MemTelecomState, ()>(state, |mut st: MemTelecomState| {
+            st.forced_error = err.clone()
+        })
+    }
+
+    fn reset() {
+        std.sync.Shared.with_mutex<MemTelecomState, ()>(state, |mut st: MemTelecomState| {
+            st = empty_mem_telecom()
+        })
+    }
+}

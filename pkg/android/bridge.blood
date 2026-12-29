@@ -1,0 +1,192 @@
+/// Android C23 JNI bridge (`BridgeNative`, `Bridge`, `Bridge.Native`) and asynchronous
+/// host event decoding (`poll_event`), plus production bundles (`LiveServices`, `Live`).
+namespace os.android
+
+/// Binary wire protocol version shared across Blood, C23 JNI glue, and Java host shims.
+pub const WIRE_VERSION: u32 = 1u32
+
+/// Asynchronous host event kind tags matching `native/android_os_jni.h` and `WireCodec.java`.
+pub const EV_NONE: u32 = 0u32
+pub const EV_NOTIFICATION_TAP: u32 = 1u32
+pub const EV_PERMISSION_RESULT: u32 = 2u32
+pub const EV_PHOTO_PICKED: u32 = 3u32
+pub const EV_CALL_STATE: u32 = 4u32
+pub const EV_CALL_AUDIO: u32 = 5u32
+pub const EV_CALL_REMOVED: u32 = 6u32
+pub const EV_FILE_PICKED: u32 = 7u32
+
+/// Exact `@repr(C)` mirror of `BloodAndroidOsCallMeta` in `native/android_os_jni.h`.
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct NativeCallMeta {
+    pub status: i32 = 0i32
+    pub payload_len: u32 = 0u32
+    pub overflow_token: u64 = 0u64
+}
+
+/// Exact `@repr(C)` mirror of `BloodAndroidOsEventMeta` in `native/android_os_jni.h`.
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct NativeEventMeta {
+    pub kind: u32 = 0u32
+    pub payload_len: u32 = 0u32
+    pub overflow_token: u64 = 0u64
+}
+
+/// Raw framed event drained from the C23 JNI event queue.
+@derive(Eq, Show)
+pub struct RawHostEvent {
+    pub kind: u32
+    pub payload: Vec<u8>
+}
+
+/// Low-level C23 JNI FFI service bound to `native/android_os_jni.c`.
+pub shareable extern service BridgeNative {
+    fn register_vm(java_vm: u64) -> i32 = "blood_android_os_register";
+    fn is_registered() -> u8 = "blood_android_os_is_registered";
+    fn invoke(opcode: u32, req: [u8], mut out: [u8], mut meta: NativeCallMeta) -> i32 = "blood_android_os_invoke";
+    fn take_overflow(token: u64, mut out: [u8]) -> i32 = "blood_android_os_take_overflow";
+    fn poll_event(mut out: [u8], mut meta: NativeEventMeta) -> i32 = "blood_android_os_poll_event";
+    fn push_event(kind: u32, payload: [u8]) -> i32 = "blood_android_os_push_event";
+    fn clear_events() = "blood_android_os_clear_events";
+    fn abi_version() -> u32 = "blood_android_os_abi_version";
+    fn struct_sizes(mut call_meta_size: u32, mut event_meta_size: u32) = "blood_android_os_struct_sizes";
+}
+
+/// Transport capability consumed by all `os.android.*Live` layers.
+pub shareable service Bridge {
+    /// Returns `true` when `AndroidOsHost` is registered with the JVM.
+    fn is_attached() -> bool;
+    /// Sends a typed binary request for `opcode` and returns the decoded response payload.
+    fn call(opcode: u32, req: [u8]) -> Vec<u8> fails { os.Error };
+    /// Drains the next raw asynchronous host event if available.
+    fn poll_raw_event() -> Option<RawHostEvent> fails { os.Error };
+}
+
+/// Registers `JavaVM *` and `dev/willsmanley/blood/androidos/AndroidOsHost` from `JNI_OnLoad`.
+pub fn register_jni(java_vm: u64) -> i32 needs { BridgeNative } {
+    BridgeNative.register_vm(java_vm)
+}
+
+/// Decodes a `RawHostEvent` into a portable `os.HostEvent`.
+pub fn decode_host_event(raw: RawHostEvent) -> os.HostEvent fails { os.Error } {
+    if raw.kind == EV_NOTIFICATION_TAP {
+        .NotificationTap { tap: decode_notification_tap(raw.payload.view_of())? }
+    } else if raw.kind == EV_PERMISSION_RESULT {
+        .PermissionResult { batch: decode_permission_batch(raw.payload.view_of())? }
+    } else if raw.kind == EV_PHOTO_PICKED {
+        .PhotoPicked { photo: decode_picked_photo(raw.payload.view_of())? }
+    } else if raw.kind == EV_FILE_PICKED {
+        .FilePicked { file: decode_picked_file(raw.payload.view_of())? }
+    } else if raw.kind == EV_CALL_STATE {
+        .CallStateChanged { call: decode_call_info(raw.payload.view_of())? }
+    } else if raw.kind == EV_CALL_AUDIO {
+        .CallAudioChanged { audio: decode_audio_state(raw.payload.view_of())? }
+    } else if raw.kind == EV_CALL_REMOVED {
+        .CallRemoved { call_id: decode_call_removed(raw.payload.view_of())? }
+    } else {
+        fail os.Error.Decode { offset: 0u64, detail: "unknown host event kind" }
+    }
+}
+
+/// Polls and decodes the next asynchronous Android host event from `Bridge`.
+pub fn poll_event() -> Option<os.HostEvent> needs { Bridge } fails { os.Error } {
+    match Bridge.poll_raw_event()? {
+        .None => .None,
+        .Some(raw) => .Some(decode_host_event(raw)?),
+    }
+}
+
+priv fn take_payload(
+    fast_buf: [u8],
+    payload_len: u32,
+    overflow_token: u64,
+    rc: i32,
+) -> Vec<u8> needs { BridgeNative } fails { os.Error } {
+    let n = payload_len.to_u64()
+    if n == 0u64 {
+        return Vec.new<u8>()
+    }
+    if rc == os.STATUS_MORE_DATA {
+        if overflow_token == 0u64 || n > os.MAX_WIRE_FRAME_BYTES {
+            fail os.Error.Decode { offset: 0u64, detail: "invalid overflow response metadata" }
+        }
+        let full: Vec<u8> = Vec.filled<u8>(n, 0u8)
+        let take_rc = BridgeNative.take_overflow(overflow_token, mut full.view_of_mut())
+        if take_rc != os.STATUS_OK {
+            fail os.Error.Host { code: take_rc, message: "failed to copy overflow bridge buffer" }
+        }
+        return full
+    }
+    if n > fast_buf.len() {
+        fail os.Error.Decode { offset: 0u64, detail: "bridge reported payload larger than fast buffer" }
+    }
+    let out: Vec<u8> = Vec.with_capacity(n)
+    out.push_bytes(fast_buf[0u64..n])
+    out
+}
+
+/// Production `Bridge` layer talking directly to `native/android_os_jni.c`.
+pub layer Bridge.Native: Bridge needs { BridgeNative } {
+    fn is_attached() -> bool {
+        BridgeNative.is_registered() != 0u8
+    }
+
+    fn call(opcode: u32, req: [u8]) -> Vec<u8> fails { os.Error } {
+        let fast_buf: [u8; 4096] = [0u8; 4096]
+        let meta = NativeCallMeta {}
+        let rc = BridgeNative.invoke(opcode, req, mut fast_buf, mut meta)
+        let payload = take_payload(fast_buf, meta.payload_len, meta.overflow_token, rc)?
+        if meta.status != os.STATUS_OK {
+            fail os.error_from_status(meta.status, payload.view_of())
+        }
+        payload
+    }
+
+    fn poll_raw_event() -> Option<RawHostEvent> fails { os.Error } {
+        let fast_buf: [u8; 4096] = [0u8; 4096]
+        let meta = NativeEventMeta {}
+        let rc = BridgeNative.poll_event(mut fast_buf, mut meta)
+        if rc == os.STATUS_EMPTY || meta.kind == EV_NONE {
+            return .None
+        }
+        if rc != os.STATUS_OK && rc != os.STATUS_MORE_DATA {
+            fail os.error_from_status(rc, [])
+        }
+        let payload = take_payload(fast_buf, meta.payload_len, meta.overflow_token, rc)?
+        .Some(RawHostEvent { kind: meta.kind, payload })
+    }
+}
+
+/// Exported ABI version symbol so `os.android` can also be verified as a standalone `cdylib`.
+@export("blood_android_os_blood_abi_version")
+pub fn blood_abi_version() -> u32 {
+    WIRE_VERSION
+}
+
+/// Bundle of all 9 Android `os.*` service layers (requires `Bridge` in scope).
+pub bundle LiveServices = {
+    KeystoreLive,
+    ClipboardLive,
+    NotificationsLive,
+    SystemLive,
+    BiometricsLive,
+    ContactsLive,
+    AudioLive,
+    LocationLive,
+    TelecomLive,
+}
+
+/// Full production Android bundle wiring `Bridge.Native` and all 9 `os` services.
+pub bundle Live = {
+    Bridge.Native,
+    KeystoreLive,
+    ClipboardLive,
+    NotificationsLive,
+    SystemLive,
+    BiometricsLive,
+    ContactsLive,
+    AudioLive,
+    LocationLive,
+    TelecomLive,
+}

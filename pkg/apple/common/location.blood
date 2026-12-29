@@ -1,0 +1,96 @@
+/// Apple `CLLocationManager` (`CoreLocation.framework`) implementation of `os.Location`
+/// shared across `os.ios` and `os.macos`.
+namespace os.apple
+
+/// `CLAccuracyAuthorization` raw values (`FullAccuracy = 0`, `ReducedAccuracy = 1`).
+pub const CL_ACCURACY_FULL: i64 = 0i64
+pub const CL_ACCURACY_REDUCED: i64 = 1i64
+
+/// Exact `@repr(C)` mirror of CoreLocation's `CLLocationCoordinate2D` (`{ double latitude; double longitude; }`).
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct ClCoordinate2D {
+    pub latitude: f64
+    pub longitude: f64
+}
+
+/// `CoreLocation.framework` Objective-C bindings.
+pub extern service CoreLocationObjc {
+    @objc_class("CLLocationManager") fn manager_cls() -> objc.ObjcClass;
+    @objc("new") fn manager_new(cls: objc.ObjcClass) -> objc.Retained<objc.AnyObj>;
+    @objc("authorizationStatus") fn auth_status(mgr: objc.Id<objc.AnyObj>) -> i32;
+    @objc("accuracyAuthorization") fn accuracy_auth(mgr: objc.Id<objc.AnyObj>) -> i64;
+    @objc("location") fn last_location(mgr: objc.Id<objc.AnyObj>) -> Option<objc.Id<objc.AnyObj>>;
+    @objc("coordinate") fn loc_coordinate(loc: objc.Id<objc.AnyObj>) -> ClCoordinate2D;
+    @objc("horizontalAccuracy") fn loc_horizontal_accuracy(loc: objc.Id<objc.AnyObj>) -> f64;
+    @objc("altitude") fn loc_altitude(loc: objc.Id<objc.AnyObj>) -> f64;
+    @objc("timestamp") fn loc_timestamp(loc: objc.Id<objc.AnyObj>) -> Option<objc.Id<objc.AnyObj>>;
+    @objc("timeIntervalSince1970") fn date_epoch_secs(date: objc.Id<objc.AnyObj>) -> f64;
+}
+
+/// Apple `CLLocationManager` implementation of `os.Location`.
+pub layer LocationLive: os.Location needs { CoreLocationObjc, objc.AutoreleasePool, objc.ObjcArc } {
+    fn permission_state() -> os.LocationPermissionState fails { os.Error } {
+        let mgr = CoreLocationObjc.manager_new(CoreLocationObjc.manager_cls())
+        defer objc.release(move mgr)
+        let raw = objc.with_id(mgr, |mid| {
+            CoreLocationObjc.auth_status(mid)
+        })
+        let full = objc.with_id(mgr, |mid| {
+            CoreLocationObjc.accuracy_auth(mid) == CL_ACCURACY_FULL
+        })
+        cl_auth_to_permission(raw, full)
+    }
+
+    fn current_location(accuracy: os.LocationAccuracy) -> Option<os.LocationFix> fails { os.Error } {
+        objc.with_autorelease_pool(|| -> Option<os.LocationFix> {
+            let mgr = CoreLocationObjc.manager_new(CoreLocationObjc.manager_cls())
+            defer objc.release(move mgr)
+            let raw_auth = objc.with_id(mgr, |mid| {
+                CoreLocationObjc.auth_status(mid)
+            })
+            let full = objc.with_id(mgr, |mid| {
+                CoreLocationObjc.accuracy_auth(mid) == CL_ACCURACY_FULL
+            })
+            let perm = cl_auth_to_permission(raw_auth, full)
+            let allowed = match perm {
+                .GrantedFine => true,
+                .GrantedCoarse => accuracy is .Coarse,
+                .Denied | .Restricted => false,
+            }
+            if !allowed {
+                fail os.Error.PermissionDenied { permission: "location" }
+            }
+            let loc_opt = objc.with_id(mgr, |mid| {
+                CoreLocationObjc.last_location(mid)
+            })
+            match move loc_opt {
+                .None => .None,
+                .Some(loc) => {
+                    defer objc.end_autoreleased(move loc)
+                    let h_acc = CoreLocationObjc.loc_horizontal_accuracy(loc)
+                    if h_acc < 0.0 {
+                        return .None
+                    }
+                    let coord = CoreLocationObjc.loc_coordinate(loc)
+                    let alt = CoreLocationObjc.loc_altitude(loc)
+                    let ts_ms: i64 = match CoreLocationObjc.loc_timestamp(loc) {
+                        .None => 0i64,
+                        .Some(dt) => {
+                            defer objc.end_autoreleased(move dt)
+                            (CoreLocationObjc.date_epoch_secs(dt) * 1000.0).to_i64()
+                        },
+                    }
+                    .Some(os.LocationFix {
+                        latitude: coord.latitude,
+                        longitude: coord.longitude,
+                        accuracy_meters: h_acc,
+                        altitude_meters: .Some(alt),
+                        timestamp_ms: ts_ms,
+                        provider: "corelocation",
+                    })
+                },
+            }
+        })
+    }
+}

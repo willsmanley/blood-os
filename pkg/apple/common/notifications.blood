@@ -1,0 +1,154 @@
+/// Apple `UNUserNotificationCenter` implementation of `os.Notifications`
+/// shared across `os.ios` and `os.macos`.
+namespace os.apple
+
+/// `UserNotifications.framework` Objective-C bindings.
+pub extern service UserNotificationsObjc {
+    @objc_class("UNUserNotificationCenter") fn center_cls() -> objc.ObjcClass;
+    @objc("currentNotificationCenter") fn current_center(cls: objc.ObjcClass) -> Option<objc.Id<objc.AnyObj>>;
+    @objc("addNotificationRequest:withCompletionHandler:") fn add_request(
+        center: objc.Id<objc.AnyObj>,
+        req: objc.Id<objc.AnyObj>,
+        completion: Option<std.ffi.Ptr<u8>>,
+    );
+    @objc("removeDeliveredNotificationsWithIdentifiers:") fn remove_delivered(
+        center: objc.Id<objc.AnyObj>,
+        ids: objc.Id<objc.AnyObj>,
+    );
+    @objc("removePendingNotificationRequestsWithIdentifiers:") fn remove_pending(
+        center: objc.Id<objc.AnyObj>,
+        ids: objc.Id<objc.AnyObj>,
+    );
+    @objc("removeAllDeliveredNotifications") fn remove_all_delivered(center: objc.Id<objc.AnyObj>);
+    @objc("removeAllPendingNotificationRequests") fn remove_all_pending(center: objc.Id<objc.AnyObj>);
+
+    @objc_class("UNMutableNotificationContent") fn content_cls() -> objc.ObjcClass;
+    @objc("new") fn content_new(cls: objc.ObjcClass) -> objc.Retained<objc.AnyObj>;
+    @objc("setTitle:") fn content_set_title(content: objc.Id<objc.AnyObj>, title: objc.Id<objc.AnyObj>);
+    @objc("setBody:") fn content_set_body(content: objc.Id<objc.AnyObj>, body: objc.Id<objc.AnyObj>);
+    @objc("setThreadIdentifier:") fn content_set_thread(content: objc.Id<objc.AnyObj>, thread: objc.Id<objc.AnyObj>);
+    @objc("setCategoryIdentifier:") fn content_set_category(content: objc.Id<objc.AnyObj>, cat: objc.Id<objc.AnyObj>);
+
+    @objc_class("UNNotificationRequest") fn request_cls() -> objc.ObjcClass;
+    @objc("requestWithIdentifier:content:trigger:") fn request_make(
+        cls: objc.ObjcClass,
+        identifier: objc.Id<objc.AnyObj>,
+        content: objc.Id<objc.AnyObj>,
+        trigger: Option<std.ffi.Ptr<u8>>,
+    ) -> Option<objc.Id<objc.AnyObj>>;
+}
+
+/// Formats a stable `UNNotificationRequest` identifier from `(id, tag)`.
+pub fn notification_identifier(id: i32, tag: str) -> str {
+    if tag.is_empty() {
+        "blood-os:$id"
+    } else {
+        "blood-os:$tag:$id"
+    }
+}
+
+/// Apple `UNUserNotificationCenter` implementation of `os.Notifications`.
+pub layer NotificationsLive: os.Notifications needs {
+    UserNotificationsObjc,
+    FoundationObjc,
+    objc.AutoreleasePool,
+    objc.ObjcArc,
+} {
+    fn create_channel(channel: os.NotificationChannel) fails { os.Error } {
+        if channel.id.is_empty() {
+            fail os.Error.InvalidArgument { detail: "notification channel id cannot be empty" }
+        }
+        if channel.name.is_empty() {
+            fail os.Error.InvalidArgument { detail: "notification channel name cannot be empty" }
+        }
+        os.validate_no_nul(channel.id, "notification channel id")?
+    }
+
+    fn post(request: os.NotificationRequest) fails { os.Error } {
+        if request.channel_id.is_empty() {
+            fail os.Error.InvalidArgument { detail: "notification channel_id cannot be empty" }
+        }
+        os.validate_no_nul(request.channel_id, "notification channel_id")?
+        os.validate_no_nul(request.tag, "notification tag")?
+
+        objc.with_autorelease_pool(|| -> () {
+            let center = match UserNotificationsObjc.current_center(UserNotificationsObjc.center_cls()) {
+                .Some(c) => move c,
+                .None => fail os.Error.Unavailable { reason: "UNUserNotificationCenter unavailable" },
+            }
+            defer objc.end_autoreleased(move center)
+
+            let content = UserNotificationsObjc.content_new(UserNotificationsObjc.content_cls())
+            defer objc.release(move content)
+
+            let ns_ident = ns_string_from_str(notification_identifier(request.id, request.tag))?
+            defer objc.end_autoreleased(move ns_ident)
+            let ns_title = ns_string_from_str(request.title)?
+            defer objc.end_autoreleased(move ns_title)
+            let ns_body = ns_string_from_str(request.body)?
+            defer objc.end_autoreleased(move ns_body)
+            let ns_cat = ns_string_from_str(request.channel_id)?
+            defer objc.end_autoreleased(move ns_cat)
+            let ns_group = ns_string_from_str(request.group_key)?
+            defer objc.end_autoreleased(move ns_group)
+
+            let req_opt: Option<objc.Id<objc.AnyObj>> = objc.with_id(content, |cid| {
+                UserNotificationsObjc.content_set_title(cid, ns_title)
+                UserNotificationsObjc.content_set_body(cid, ns_body)
+                UserNotificationsObjc.content_set_category(cid, ns_cat)
+                if !request.group_key.is_empty() {
+                    UserNotificationsObjc.content_set_thread(cid, ns_group)
+                }
+                UserNotificationsObjc.request_make(
+                    UserNotificationsObjc.request_cls(),
+                    ns_ident,
+                    cid,
+                    .None,
+                )
+            })
+
+            match move req_opt {
+                .None => fail os.Error.Host { code: -1i32, message: "UNNotificationRequest creation returned nil" },
+                .Some(un_req) => {
+                    defer objc.end_autoreleased(move un_req)
+                    UserNotificationsObjc.add_request(center, un_req, .None)
+                },
+            }
+        })
+    }
+
+    fn cancel(id: i32, tag: str) fails { os.Error } {
+        os.validate_no_nul(tag, "notification tag")?
+        objc.with_autorelease_pool(|| -> () {
+            let center = match UserNotificationsObjc.current_center(UserNotificationsObjc.center_cls()) {
+                .Some(c) => move c,
+                .None => fail os.Error.Unavailable { reason: "UNUserNotificationCenter unavailable" },
+            }
+            defer objc.end_autoreleased(move center)
+
+            let arr = match FoundationObjc.ns_mut_array_new(FoundationObjc.ns_mut_array_cls()) {
+                .Some(a) => move a,
+                .None => fail os.Error.Host { code: -1i32, message: "NSMutableArray allocation failed" },
+            }
+            defer objc.end_autoreleased(move arr)
+
+            let ns_ident = ns_string_from_str(notification_identifier(id, tag))?
+            defer objc.end_autoreleased(move ns_ident)
+            FoundationObjc.ns_mut_array_add(arr, ns_ident)
+            UserNotificationsObjc.remove_delivered(center, arr)
+            UserNotificationsObjc.remove_pending(center, arr)
+        })
+    }
+
+    fn cancel_all() fails { os.Error } {
+        objc.with_autorelease_pool(|| -> () {
+            let center = match UserNotificationsObjc.current_center(UserNotificationsObjc.center_cls()) {
+                .Some(c) => move c,
+                .None => fail os.Error.Unavailable { reason: "UNUserNotificationCenter unavailable" },
+            }
+            defer objc.end_autoreleased(move center)
+            UserNotificationsObjc.remove_all_delivered(center)
+            UserNotificationsObjc.remove_all_pending(center)
+        })
+    }
+}

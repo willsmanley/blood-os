@@ -1,0 +1,162 @@
+/// iOS `UIKit` system interactions (`UIImpactFeedbackGenerator`, `UINotificationFeedbackGenerator`,
+/// `UISelectionFeedbackGenerator`, and `UIApplication.openURL:options:completionHandler:`).
+namespace os.ios
+
+/// `UIImpactFeedbackStyle` constants.
+pub const UI_IMPACT_LIGHT: i64 = 0i64
+pub const UI_IMPACT_MEDIUM: i64 = 1i64
+pub const UI_IMPACT_HEAVY: i64 = 2i64
+
+/// `UINotificationFeedbackType` constants.
+pub const UI_NOTIF_SUCCESS: i64 = 0i64
+pub const UI_NOTIF_WARNING: i64 = 1i64
+pub const UI_NOTIF_ERROR: i64 = 2i64
+
+/// `UIKit` haptic and URL launch Objective-C bindings.
+pub extern service UiSystemObjc {
+    @objc_class("UIApplication") fn app_cls() -> objc.ObjcClass;
+    @objc("sharedApplication") fn shared_app(cls: objc.ObjcClass) -> Option<objc.Id<objc.AnyObj>>;
+    @objc("openURL:options:completionHandler:") fn open_url(
+        app: objc.Id<objc.AnyObj>,
+        url: objc.Id<objc.AnyObj>,
+        options: objc.Id<objc.AnyObj>,
+        completion: Option<std.ffi.Ptr<u8>>,
+    );
+
+    @objc_class("UIImpactFeedbackGenerator") fn impact_cls() -> objc.ObjcClass;
+    @objc("alloc") fn impact_alloc(cls: objc.ObjcClass) -> objc.Retained<objc.AnyObj>;
+    /// Objective-C `initWithStyle:` consumes the `+1` `alloc` receiver and returns a `+1` initialized
+    /// object (or `nil` after releasing the receiver internally).
+    @objc("initWithStyle:") fn impact_init(move obj: objc.Retained<objc.AnyObj>, style: i64) -> Option<objc.Retained<objc.AnyObj>>;
+    @objc("impactOccurred") fn impact_occurred(gen: objc.Id<objc.AnyObj>);
+
+    @objc_class("UINotificationFeedbackGenerator") fn notif_gen_cls() -> objc.ObjcClass;
+    @objc("new") fn notif_gen_new(cls: objc.ObjcClass) -> objc.Retained<objc.AnyObj>;
+    @objc("notificationOccurred:") fn notif_occurred(gen: objc.Id<objc.AnyObj>, kind: i64);
+
+    @objc_class("UISelectionFeedbackGenerator") fn sel_gen_cls() -> objc.ObjcClass;
+    @objc("new") fn sel_gen_new(cls: objc.ObjcClass) -> objc.Retained<objc.AnyObj>;
+    @objc("selectionChanged") fn selection_changed(gen: objc.Id<objc.AnyObj>);
+}
+
+/// Maps `os.HapticEffect` to an iOS UIKit feedback style tag.
+pub fn haptic_style_code(effect: os.HapticEffect) -> i64 {
+    match effect {
+        .Click => UI_IMPACT_LIGHT,
+        .DoubleClick => UI_IMPACT_MEDIUM,
+        .HeavyClick | .LongPress => UI_IMPACT_HEAVY,
+        .Tick => 10i64,
+        .Confirm => 20i64 + UI_NOTIF_SUCCESS,
+        .Reject => 20i64 + UI_NOTIF_ERROR,
+    }
+}
+
+/// iOS `UIKit` implementation of `os.System`.
+pub layer SystemLive: os.System needs {
+    UiSystemObjc,
+    os.apple.FoundationObjc,
+    objc.AutoreleasePool,
+    objc.ObjcArc,
+} {
+    fn haptic(effect: os.HapticEffect) fails { os.Error } {
+        objc.with_autorelease_pool(|| {
+            match effect {
+                .Tick => {
+                    let gen = UiSystemObjc.sel_gen_new(UiSystemObjc.sel_gen_cls())
+                    defer objc.release(move gen)
+                    objc.with_id(gen, |gid| { UiSystemObjc.selection_changed(gid) })
+                },
+                .Confirm => {
+                    let gen = UiSystemObjc.notif_gen_new(UiSystemObjc.notif_gen_cls())
+                    defer objc.release(move gen)
+                    objc.with_id(gen, |gid| { UiSystemObjc.notif_occurred(gid, UI_NOTIF_SUCCESS) })
+                },
+                .Reject => {
+                    let gen = UiSystemObjc.notif_gen_new(UiSystemObjc.notif_gen_cls())
+                    defer objc.release(move gen)
+                    objc.with_id(gen, |gid| { UiSystemObjc.notif_occurred(gid, UI_NOTIF_ERROR) })
+                },
+                .Click | .DoubleClick | .HeavyClick | .LongPress => {
+                    let style = haptic_style_code(effect)
+                    let raw = UiSystemObjc.impact_alloc(UiSystemObjc.impact_cls())
+                    if UiSystemObjc.impact_init(move raw, style) is .Some(gen) {
+                        defer objc.release(move gen)
+                        objc.with_id(gen, |gid| { UiSystemObjc.impact_occurred(gid) })
+                    }
+                },
+            }
+        })
+    }
+
+    fn share(payload: os.SharePayload) fails { os.Error } {
+        if payload.text.is_empty() {
+            fail os.Error.InvalidArgument { detail: "share payload text cannot be empty" }
+        }
+        fail os.Error.Unavailable {
+            reason: "presenting UIActivityViewController requires an active UIViewController under Xcode iOS SDK",
+        }
+    }
+
+    fn open_url(url: str) fails { os.Error } {
+        os.validate_open_url(url)?
+        objc.with_autorelease_pool(|| -> () {
+            let app = match UiSystemObjc.shared_app(UiSystemObjc.app_cls()) {
+                .Some(a) => move a,
+                .None => fail os.Error.NotAttached,
+            }
+            defer objc.end_autoreleased(move app)
+
+            let ns_str = os.apple.ns_string_from_str(url)?
+            defer objc.end_autoreleased(move ns_str)
+            let ns_url = match os.apple.FoundationObjc.ns_url_from_string(
+                os.apple.FoundationObjc.ns_url_cls(),
+                ns_str,
+            ) {
+                .Some(u) => move u,
+                .None => fail os.Error.InvalidArgument { detail: "NSURL rejected URL" },
+            }
+            defer objc.end_autoreleased(move ns_url)
+
+            let opts = match os.apple.FoundationObjc.ns_mut_dict_new(
+                os.apple.FoundationObjc.ns_mut_dict_cls(),
+            ) {
+                .Some(d) => move d,
+                .None => fail os.Error.Host { code: -1i32, message: "NSMutableDictionary allocation failed" },
+            }
+            defer objc.end_autoreleased(move opts)
+            UiSystemObjc.open_url(app, ns_url, opts, .None)
+        })
+    }
+
+    fn pick_photo(_options: os.PhotoPickOptions) -> Option<os.PickedPhoto> fails { os.Error } {
+        fail os.Error.Unavailable {
+            reason: "presenting PHPickerViewController requires an active UIViewController under Xcode iOS SDK",
+        }
+    }
+
+    fn pick_file(options: os.FilePickOptions) -> Option<os.PickedFile> fails { os.Error } {
+        os.validate_no_nul(options.title, "file picker title")?
+        fail os.Error.Unavailable {
+            reason: "presenting UIDocumentPickerViewController requires an active UIViewController under Xcode iOS SDK",
+        }
+    }
+
+    fn check_permission(permission: str) -> os.PermissionStatus fails { os.Error } {
+        if permission.is_empty() {
+            fail os.Error.InvalidArgument { detail: "permission name cannot be empty" }
+        }
+        os.validate_no_nul(permission, "permission")?
+        fail os.Error.Unavailable {
+            reason: "query domain-specific iOS permission via Contacts/Location/Notifications services",
+        }
+    }
+
+    fn request_permissions(_request_code: i32, permissions: [str]) -> os.PermissionBatch fails { os.Error } {
+        if permissions.len() == 0u64 {
+            fail os.Error.InvalidArgument { detail: "permissions list cannot be empty" }
+        }
+        fail os.Error.Unavailable {
+            reason: "request domain-specific iOS permissions via Contacts/Location/Notifications services",
+        }
+    }
+}

@@ -1,0 +1,215 @@
+/// Offline unit tests for `os.linux`:
+/// - All 5 desktop `os.linux.*Live` services exercised over a deterministic mock `Bridge`
+/// - Real C23 Linux shim ABI verification, fast-path + >4 KiB overflow buffer slab round-trips,
+///   and URL allowlist rejection inside C23
+namespace os.linux.tests
+
+priv layer MockLinuxBridge: os.linux.Bridge {
+    fn has_session_bus() -> bool { true }
+
+    fn call(opcode: u32, req: [u8]) -> Vec<u8> fails { os.Error } {
+        if opcode == os.linux.OP_KEYSTORE_GET {
+            let r = os.WireReader.new(req)
+            let alias = r.read_str()?
+            r.finish()?
+            let w = os.WireWriter.new()
+            if alias == "desktop_token" {
+                w.push_bool(true)
+                w.push_str("secret-linux-value")?
+            } else {
+                w.push_bool(false)
+            }
+            w.into_vec()
+        } else if opcode == os.linux.OP_KEYSTORE_PUT
+            || opcode == os.linux.OP_CLIPBOARD_SET
+            || opcode == os.linux.OP_CLIPBOARD_CLEAR
+            || opcode == os.linux.OP_NOTIF_CREATE_CHANNEL
+            || opcode == os.linux.OP_NOTIF_POST
+            || opcode == os.linux.OP_NOTIF_CANCEL
+            || opcode == os.linux.OP_NOTIF_CANCEL_ALL
+            || opcode == os.linux.OP_SYS_OPEN_URL
+            || opcode == os.linux.OP_AUDIO_SET_ROUTE
+        {
+            Vec.new<u8>()
+        } else if opcode == os.linux.OP_KEYSTORE_DELETE {
+            os.encode_bool_resp(true)
+        } else if opcode == os.linux.OP_CLIPBOARD_GET {
+            let w = os.WireWriter.new()
+            w.push_opt_str(.Some("wayland-clip"))?
+            w.into_vec()
+        } else if opcode == os.linux.OP_SYS_PICK_PHOTO {
+            let w = os.WireWriter.new()
+            w.push_bool(true)
+            w.push_str("file:///tmp/photo.png")?
+            w.push_str("image/*")?
+            w.push_str("photo.png")?
+            let bytes: [u8; 3] = [0x89u8, 0x50u8, 0x4eu8]
+            w.push_bytes(bytes)?
+            w.into_vec()
+        } else if opcode == os.linux.OP_SYS_PICK_FILE {
+            let w = os.WireWriter.new()
+            w.push_bool(true)
+            w.push_str("file:///tmp/doc.txt")?
+            w.push_str("application/octet-stream")?
+            w.push_str("doc.txt")?
+            w.push_u64(4u64)
+            let bytes: [u8; 4] = [0x74u8, 0x65u8, 0x73u8, 0x74u8]
+            w.push_bytes(bytes)?
+            w.into_vec()
+        } else if opcode == os.linux.OP_AUDIO_LIST_DEVICES {
+            let w = os.WireWriter.new()
+            w.push_u32(2u32)
+            w.push_str("42")?
+            w.push_str("alsa_output.pci-0000_00_1f.3.analog-stereo")?
+            w.push_u8(os.AudioDeviceKind.BuiltInSpeaker.to_tag())
+            w.push_bool(true)
+            w.push_bool(false)
+            w.push_bool(true)
+
+            w.push_str("55")?
+            w.push_str("bluez_output.AA_BB_CC_DD_EE_FF.1")?
+            w.push_u8(os.AudioDeviceKind.BluetoothA2dp.to_tag())
+            w.push_bool(true)
+            w.push_bool(false)
+            w.push_bool(false)
+            w.into_vec()
+        } else if opcode == os.linux.OP_AUDIO_ACTIVE_ROUTE {
+            os.linux.encode_audio_route(.Speaker)
+        } else {
+            fail os.Error.Unavailable { reason: "unknown linux opcode" }
+        }
+    }
+}
+
+test "os.linux.LiveDesktopServices round-trips Secret Service, Clipboard, Notifications, System, and Audio" {
+    provide { MockLinuxBridge, os.linux.LiveDesktopServices } {
+        assert os.linux.Bridge.has_session_bus()
+
+        // Keystore
+        assert os.Keystore.get_str("desktop_token")? == .Some("secret-linux-value")
+        assert os.Keystore.get("absent")?.is_none()
+        os.Keystore.put_str("desktop_token", "new-secret")?
+        assert os.Keystore.delete("desktop_token")?
+
+        // Clipboard
+        assert os.Clipboard.get_text()? == .Some("wayland-clip")
+        os.Clipboard.set_sensitive("112233", "OTP")?
+        os.Clipboard.clear()?
+
+        // Notifications
+        os.Notifications.create_channel(os.NotificationChannel { id: "alerts", name: "Alerts" })?
+        os.Notifications.post(os.NotificationRequest {
+            id: 10i32,
+            tag: "desktop",
+            channel_id: "alerts",
+            title: "Build done",
+            body: "All checks passed",
+        })?
+        os.Notifications.cancel(10i32, "desktop")?
+        os.Notifications.cancel_all()?
+
+        // System
+        os.System.haptic(.Click)?
+        assert (try { os.System.share(os.SharePayload { text: "hi" })? }) is .Err(.Unavailable { .. })
+        os.System.open_url("https://example.com")?
+        assert (try { os.System.open_url("file:///etc/passwd")? }) is .Err(.InvalidArgument { .. })
+        let photo = os.System.pick_photo(os.PhotoPickOptions {})?
+        assert photo is .Some(p) && p.display_name == "photo.png" && p.bytes.len() == 3u64
+        let file = os.System.pick_file(os.FilePickOptions { title: "Open", mime_types: ["text/plain"] })?
+        assert file is .Some(f) && f.display_name == "doc.txt" && f.size_bytes == 4u64
+        assert os.System.check_permission("desktop.files")? == .Granted
+
+        // Audio
+        assert os.Audio.request_focus(.Gain)? == .Granted
+        let devs = os.Audio.list_devices()?
+        assert devs.len() == 2u64 && devs[0].is_active && devs[1].kind == .BluetoothA2dp
+        assert os.Audio.active_route()? == .Speaker
+        os.Audio.set_route(.Bluetooth)?
+        os.Audio.abandon_focus()?
+    }
+}
+
+test "C23 Linux shim ABI layout, fast-path + overflow slab, and URL validation" {
+    provide { os.linux.BridgeNative, os.linux.Bridge.Native } {
+        let c_call_size: u32 = 0u32
+        os.linux.BridgeNative.struct_sizes(mut c_call_size)
+        assert c_call_size.to_u64() == std.mem.size_of<os.linux.NativeCallMeta>()
+        assert c_call_size == 16u32
+        assert os.linux.BridgeNative.abi_version() == os.linux.WIRE_VERSION
+
+        // Fast-path (< 4 KiB) echo through native C23 shim
+        let small: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+        let echoed_small = os.linux.echo_through_native(small)?
+        assert echoed_small == [1u8, 2u8, 3u8, 4u8]
+
+        // Overflow (> 4 KiB) echo exercising C23 overflow slab + take_overflow
+        let big: Vec<u8> = Vec.filled<u8>(10_000u64, 0x42u8)
+        big[0] = 0x11u8
+        big[9_999] = 0x99u8
+        let echoed_big = os.linux.echo_through_native(big.view_of())?
+        assert echoed_big.len() == 10_000u64 && echoed_big[0] == 0x11u8 && echoed_big[9_999] == 0x99u8
+
+        // C23 shim itself enforces the URL scheme allowlist even if called directly
+        let w = os.WireWriter.new()
+        w.push_str("file:///etc/hosts")?
+        let bad_url_req = w.into_vec()
+        assert (try {
+            os.linux.Bridge.call(os.linux.OP_SYS_OPEN_URL, bad_url_req.view_of())?
+        }) is .Err(.InvalidArgument { .. })
+
+        // C23 shim rejects embedded NUL bytes inside wire strings
+        let wn = os.WireWriter.new()
+        wn.push_str("https://example.com/\0evil")?
+        let nul_req = wn.into_vec()
+        assert (try {
+            os.linux.Bridge.call(os.linux.OP_SYS_OPEN_URL, nul_req.view_of())?
+        }) is .Err(.InvalidArgument { .. })
+
+        // C23 shim rejects trailing bytes on NOTIF_CREATE_CHANNEL
+        let extra: [u8; 1] = [0x01u8]
+        assert (try {
+            os.linux.Bridge.call(os.linux.OP_NOTIF_CREATE_CHANNEL, extra)?
+        }) is .Err(.InvalidArgument { .. })
+
+        // C23 shim rejects truncated notification action (missing deep_link)
+        let wt = os.WireWriter.new()
+        wt.push_i32(1i32)
+        wt.push_str("tag")?
+        wt.push_str("ch")?
+        wt.push_str("Title")?
+        wt.push_str("Body")?
+        wt.push_str("")?
+        wt.push_str("")?
+        wt.push_bool(false)
+        wt.push_bool(true)
+        wt.push_u32(1u32)
+        wt.push_str("act1")?
+        wt.push_str("Reply")?
+        let trunc_notif = wt.into_vec()
+        assert (try {
+            os.linux.Bridge.call(os.linux.OP_NOTIF_POST, trunc_notif.view_of())?
+        }) is .Err(.InvalidArgument { .. })
+
+        // Unknown opcode returns Unavailable cleanly
+        assert (try {
+            os.linux.Bridge.call(0x9999u32, [])?
+        }) is .Err(.Unavailable { .. })
+    }
+}
+
+test "Linux desktop fallback layers report Unavailable cleanly" {
+    provide {
+        os.linux.BiometricsUnsupported,
+        os.linux.ContactsUnsupported,
+        os.linux.LocationUnsupported,
+        os.linux.TelecomUnsupported,
+    } {
+        assert os.Biometrics.availability(true)? == .Unsupported
+        assert (try { os.Biometrics.authenticate(os.BiometricPromptRequest { title: "Auth" })? }) is .Err(.Unavailable { .. })
+        assert (try { os.Contacts.query_contacts(os.ContactQuery {})? }) is .Err(.Unavailable { .. })
+        assert os.Location.permission_state()? == .Restricted
+        assert (try { os.Location.current_location(.Coarse)? }) is .Err(.Unavailable { .. })
+        assert !os.Telecom.is_default_dialer()?
+        assert (try { os.Telecom.active_calls()? }) is .Err(.Unavailable { .. })
+    }
+}

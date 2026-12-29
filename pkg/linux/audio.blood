@@ -1,0 +1,74 @@
+/// Linux PipeWire / PulseAudio device route implementation of `os.Audio`.
+namespace os.linux
+
+pub const OP_AUDIO_LIST_DEVICES: u32 = 0x0803u32
+pub const OP_AUDIO_ACTIVE_ROUTE: u32 = 0x0804u32
+pub const OP_AUDIO_SET_ROUTE: u32 = 0x0805u32
+
+pub fn decode_audio_devices(data: [u8]) -> Vec<os.AudioDevice> fails { os.Error } {
+    let r = os.WireReader.new(data)
+    let count = r.read_u32_le()?.to_u64()
+    if count > 1024u64 {
+        fail os.Error.Decode { offset: r.pos(), detail: "audio device count out of bounds" }
+    }
+    let out: Vec<os.AudioDevice> = Vec.with_capacity(count)
+    for _ in 0u64..count {
+        let id = r.read_str()?
+        let name = r.read_str()?
+        let kind = os.AudioDeviceKind.from_tag(r.read_u8()?)
+        let is_output = r.read_bool()?
+        let is_input = r.read_bool()?
+        let is_active = r.read_bool()?
+        out.push(os.AudioDevice { id, name, kind, is_output, is_input, is_active })
+    }
+    r.finish()?
+    out
+}
+
+pub fn encode_audio_route(route: os.AudioRoute) -> Vec<u8> {
+    let w = os.WireWriter.with_capacity(4u64)
+    w.push_u32(route.to_mask())
+    w.into_vec()
+}
+
+pub fn decode_audio_route(data: [u8]) -> os.AudioRoute fails { os.Error } {
+    let r = os.WireReader.new(data)
+    let mask = r.read_u32_le()?
+    r.finish()?
+    os.AudioRoute.from_mask(mask)
+}
+
+/// Linux `os.Audio` layer backed by PipeWire/PulseAudio (`pactl`).
+pub layer AudioLive: os.Audio needs { Bridge } {
+    fn request_focus(_kind: os.AudioFocusKind) -> os.AudioFocusState fails { os.Error } {
+        // Desktop Linux mixes concurrent streams without exclusive mobile audio focus.
+        .Granted
+    }
+
+    fn abandon_focus() fails { os.Error } {
+        // No-op on desktop Linux.
+    }
+
+    fn list_devices() -> Vec<os.AudioDevice> fails { os.Error } {
+        let empty: [u8; 0] = []
+        let resp = Bridge.call(OP_AUDIO_LIST_DEVICES, empty)?
+        decode_audio_devices(resp.view_of())?
+    }
+
+    fn active_route() -> os.AudioRoute fails { os.Error } {
+        let empty: [u8; 0] = []
+        let resp = Bridge.call(OP_AUDIO_ACTIVE_ROUTE, empty)?
+        decode_audio_route(resp.view_of())?
+    }
+
+    fn set_route(route: os.AudioRoute) fails { os.Error } {
+        if route.to_mask() == 0u32 {
+            fail os.Error.InvalidArgument { detail: "cannot switch to Unknown audio route" }
+        }
+        let req = encode_audio_route(route)
+        let resp = Bridge.call(OP_AUDIO_SET_ROUTE, req.view_of())?
+        if resp.len() != 0u64 {
+            fail os.Error.Decode { offset: 0u64, detail: "unexpected payload on audio set_route" }
+        }
+    }
+}

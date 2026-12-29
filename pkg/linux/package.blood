@@ -1,0 +1,25 @@
+/// `os.linux`: Linux desktop implementation of portable `os` services:
+/// Freedesktop Secret Service (`org.freedesktop.secrets`), `org.freedesktop.Notifications`,
+/// XDG `OpenURI` portal / `xdg-open`, `zenity` file/photo chooser, Wayland/X11 clipboard
+/// (`wl-copy`/`wl-paste`, `xclip`/`xsel`), and PipeWire/PulseAudio (`pactl`) routes over a C23 shim.
+Package {
+    name: "os.linux"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "os" }
+    ]
+    ffi: Ffi {
+        symbols: ["blood_linux_os_*"]
+        linux: Link {
+            c_sources: ["native/linux_os_shim.c"]
+            include_dirs: ["native"]
+            c_flags: ["-std=c23", "-Wall", "-Wextra"]
+            libs: ["dl", "pthread"]
+        }
+        common: Link {
+            include_dirs: ["native"]
+        }
+    }
+}

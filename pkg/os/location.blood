@@ -1,0 +1,172 @@
+/// Portable OS location services (`Location`): coordinates, accuracy, and permission state.
+namespace os
+
+/// Requested geographic fix accuracy.
+@derive(Copy, Eq, Show)
+pub enum LocationAccuracy {
+    Coarse,
+    Fine,
+}
+
+pub fn LocationAccuracy.to_tag(acc: LocationAccuracy) -> u8 {
+    match acc {
+        .Coarse => 0u8,
+        .Fine => 1u8,
+    }
+}
+
+pub fn LocationAccuracy.from_tag(tag: u8, offset: u64) -> LocationAccuracy fails { Error } {
+    if tag == 0u8 {
+        .Coarse
+    } else if tag == 1u8 {
+        .Fine
+    } else {
+        fail Error.Decode { offset, detail: "unknown location accuracy tag" }
+    }
+}
+
+/// Platform location permission grant state.
+@derive(Copy, Eq, Show)
+pub enum LocationPermissionState {
+    GrantedFine,
+    GrantedCoarse,
+    Denied,
+    Restricted,
+}
+
+pub fn LocationPermissionState.to_tag(st: LocationPermissionState) -> u8 {
+    match st {
+        .GrantedFine => 0u8,
+        .GrantedCoarse => 1u8,
+        .Denied => 2u8,
+        .Restricted => 3u8,
+    }
+}
+
+pub fn LocationPermissionState.from_tag(tag: u8, offset: u64) -> LocationPermissionState fails { Error } {
+    if tag == 0u8 {
+        .GrantedFine
+    } else if tag == 1u8 {
+        .GrantedCoarse
+    } else if tag == 2u8 {
+        .Denied
+    } else if tag == 3u8 {
+        .Restricted
+    } else {
+        fail Error.Decode { offset, detail: "unknown location permission state tag" }
+    }
+}
+
+/// A single WGS-84 geographic coordinate fix.
+@derive(Eq, Show)
+pub struct LocationFix {
+    pub latitude: f64
+    pub longitude: f64
+    pub accuracy_meters: f64
+    pub altitude_meters: Option<f64> = .None
+    pub timestamp_ms: i64 = 0i64
+    pub provider: str = ""
+}
+
+/// Capability service for OS geolocation.
+pub service Location {
+    /// Returns the current OS location authorization state.
+    fn permission_state() -> LocationPermissionState fails { Error };
+    /// Reads the current or best last-known geographic fix at `accuracy`.
+    fn current_location(accuracy: LocationAccuracy) -> Option<LocationFix> fails { Error };
+}
+
+// ============================================================================
+// Offline in-memory test layer (`Location.Memory` + `LocationControl`)
+// ============================================================================
+
+priv struct MemLocationState {
+    perm: LocationPermissionState
+    fix: Option<LocationFix>
+    forced_error: Option<Error>
+}
+
+priv fn empty_mem_location() -> MemLocationState {
+    MemLocationState {
+        perm: .Denied,
+        fix: .None,
+        forced_error: .None,
+    }
+}
+
+/// Test seeding and fault-injection control paired with `Location.Memory`.
+pub shareable service LocationControl {
+    fn set_permission(state: LocationPermissionState);
+    fn set_location(fix: Option<LocationFix>);
+    fn set_error(err: Option<Error>);
+    fn reset();
+}
+
+/// Pure in-memory `Location` layer for deterministic offline unit tests.
+pub layer Location.Memory: Location, LocationControl {
+    let state: std.sync.Shared<std.sync.Mutex<MemLocationState>> =
+        std.sync.Shared.new_mutex<MemLocationState>(empty_mem_location())
+
+    fn permission_state() -> LocationPermissionState fails { Error } {
+        let res: Result<LocationPermissionState, Error> = .Ok(.Denied)
+        std.sync.Shared.with_mutex<MemLocationState, ()>(state, |mut st: MemLocationState| {
+            if st.forced_error is .Some(err) {
+                res = .Err(err.clone())
+                return
+            }
+            res = .Ok(st.perm)
+        })
+        match res {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn current_location(accuracy: LocationAccuracy) -> Option<LocationFix> fails { Error } {
+        let res: Result<Option<LocationFix>, Error> = .Ok(.None)
+        std.sync.Shared.with_mutex<MemLocationState, ()>(state, |mut st: MemLocationState| {
+            if st.forced_error is .Some(err) {
+                res = .Err(err.clone())
+                return
+            }
+            let allowed = match st.perm {
+                .GrantedFine => true,
+                .GrantedCoarse => accuracy is .Coarse,
+                .Denied | .Restricted => false,
+            }
+            if !allowed {
+                res = .Err(Error.PermissionDenied { permission: "location" })
+                return
+            }
+            res = .Ok(st.fix.clone())
+        })
+        match move res {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn set_permission(perm: LocationPermissionState) {
+        std.sync.Shared.with_mutex<MemLocationState, ()>(state, |mut st: MemLocationState| {
+            st.perm = perm
+        })
+    }
+
+    fn set_location(fix: Option<LocationFix>) {
+        std.sync.Shared.with_mutex<MemLocationState, ()>(state, |mut st: MemLocationState| {
+            st.fix = fix.clone()
+        })
+    }
+
+    fn set_error(err: Option<Error>) {
+        std.sync.Shared.with_mutex<MemLocationState, ()>(state, |mut st: MemLocationState| {
+            st.forced_error = err.clone()
+        })
+    }
+
+    fn reset() {
+        std.sync.Shared.with_mutex<MemLocationState, ()>(state, |mut st: MemLocationState| {
+            st = empty_mem_location()
+        })
+    }
+}

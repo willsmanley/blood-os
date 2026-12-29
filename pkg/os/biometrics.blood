@@ -1,0 +1,175 @@
+/// Portable biometric authentication prompt (`Biometrics`):
+/// Android `BiometricPrompt`, Apple `LAContext` (Face ID / Touch ID), and Linux desktop fallback.
+namespace os
+
+/// Hardware and enrollment readiness of platform biometrics.
+@derive(Copy, Eq, Show)
+pub enum BiometricAvailability {
+    Available,
+    NoHardware,
+    HardwareUnavailable,
+    NoneEnrolled,
+    SecurityUpdateRequired,
+    Unsupported,
+}
+
+pub fn BiometricAvailability.to_tag(avail: BiometricAvailability) -> u8 {
+    match avail {
+        .Available => 0u8,
+        .NoHardware => 1u8,
+        .HardwareUnavailable => 2u8,
+        .NoneEnrolled => 3u8,
+        .SecurityUpdateRequired => 4u8,
+        .Unsupported => 5u8,
+    }
+}
+
+pub fn BiometricAvailability.from_tag(tag: u8, offset: u64) -> BiometricAvailability fails { Error } {
+    if tag == 0u8 {
+        .Available
+    } else if tag == 1u8 {
+        .NoHardware
+    } else if tag == 2u8 {
+        .HardwareUnavailable
+    } else if tag == 3u8 {
+        .NoneEnrolled
+    } else if tag == 4u8 {
+        .SecurityUpdateRequired
+    } else if tag == 5u8 {
+        .Unsupported
+    } else {
+        fail Error.Decode { offset, detail: "unknown biometric availability tag" }
+    }
+}
+
+/// Prompt metadata displayed during biometric authentication.
+@derive(Eq, Show)
+pub struct BiometricPromptRequest {
+    pub title: str
+    pub subtitle: str = ""
+    pub description: str = ""
+    pub negative_button_text: str = "Cancel"
+    pub allow_device_credential: bool = false
+}
+
+/// Outcome returned by `Biometrics.authenticate`.
+@derive(Eq, Show)
+pub enum BiometricResult {
+    Authenticated,
+    Cancelled,
+    Lockout,
+    Failed { reason: str },
+}
+
+/// Capability service for biometric / local authentication prompts.
+pub service Biometrics {
+    /// Checks whether biometric authentication is available and enrolled.
+    fn availability(allow_device_credential: bool) -> BiometricAvailability fails { Error };
+    /// Displays an OS biometric authentication prompt and returns the outcome.
+    fn authenticate(request: BiometricPromptRequest) -> BiometricResult fails { Error };
+}
+
+// ============================================================================
+// Offline in-memory test layer (`Biometrics.Memory` + `BiometricsControl`)
+// ============================================================================
+
+priv struct MemBiometricsState {
+    avail: BiometricAvailability
+    next_result: BiometricResult
+    prompts: Vec<BiometricPromptRequest>
+    forced_error: Option<Error>
+}
+
+priv fn empty_mem_biometrics() -> MemBiometricsState {
+    MemBiometricsState {
+        avail: .Available,
+        next_result: .Authenticated,
+        prompts: Vec.new<BiometricPromptRequest>(),
+        forced_error: .None,
+    }
+}
+
+/// Test inspection and seeding control paired with `Biometrics.Memory`.
+pub shareable service BiometricsControl {
+    fn set_availability(avail: BiometricAvailability);
+    fn set_next_result(result: BiometricResult);
+    fn prompts() -> Vec<BiometricPromptRequest>;
+    fn set_error(err: Option<Error>);
+    fn reset();
+}
+
+/// Pure in-memory `Biometrics` layer for deterministic offline unit tests.
+pub layer Biometrics.Memory: Biometrics, BiometricsControl {
+    let state: std.sync.Shared<std.sync.Mutex<MemBiometricsState>> =
+        std.sync.Shared.new_mutex<MemBiometricsState>(empty_mem_biometrics())
+
+    fn availability(_allow_device_credential: bool) -> BiometricAvailability fails { Error } {
+        let res: Result<BiometricAvailability, Error> = .Ok(.Unsupported)
+        std.sync.Shared.with_mutex<MemBiometricsState, ()>(state, |mut st: MemBiometricsState| {
+            if st.forced_error is .Some(err) {
+                res = .Err(err.clone())
+                return
+            }
+            res = .Ok(st.avail)
+        })
+        match res {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn authenticate(request: BiometricPromptRequest) -> BiometricResult fails { Error } {
+        if request.title.is_empty() {
+            fail Error.InvalidArgument { detail: "biometric prompt title cannot be empty" }
+        }
+        validate_no_nul(request.title, "biometric prompt title")?
+        validate_no_nul(request.negative_button_text, "biometric negative_button_text")?
+        let res: Result<BiometricResult, Error> = .Ok(.Cancelled)
+        std.sync.Shared.with_mutex<MemBiometricsState, ()>(state, |mut st: MemBiometricsState| {
+            if st.forced_error is .Some(err) {
+                res = .Err(err.clone())
+                return
+            }
+            st.prompts.push(request.clone())
+            res = .Ok(st.next_result.clone())
+        })
+        match move res {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn set_availability(avail: BiometricAvailability) {
+        std.sync.Shared.with_mutex<MemBiometricsState, ()>(state, |mut st: MemBiometricsState| {
+            st.avail = avail
+        })
+    }
+
+    fn set_next_result(result: BiometricResult) {
+        std.sync.Shared.with_mutex<MemBiometricsState, ()>(state, |mut st: MemBiometricsState| {
+            st.next_result = result.clone()
+        })
+    }
+
+    fn prompts() -> Vec<BiometricPromptRequest> {
+        let out: Vec<BiometricPromptRequest> = Vec.new<BiometricPromptRequest>()
+        std.sync.Shared.with_mutex<MemBiometricsState, ()>(state, |mut st: MemBiometricsState| {
+            for p in st.prompts {
+                out.push(p.clone())
+            }
+        })
+        out
+    }
+
+    fn set_error(err: Option<Error>) {
+        std.sync.Shared.with_mutex<MemBiometricsState, ()>(state, |mut st: MemBiometricsState| {
+            st.forced_error = err.clone()
+        })
+    }
+
+    fn reset() {
+        std.sync.Shared.with_mutex<MemBiometricsState, ()>(state, |mut st: MemBiometricsState| {
+            st = empty_mem_biometrics()
+        })
+    }
+}

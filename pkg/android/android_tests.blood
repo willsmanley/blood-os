@@ -1,0 +1,276 @@
+/// Tests for `os.android`:
+/// - All 9 `os.android.*Live` layers exercised end to end over a deterministic wire `Bridge` mock
+/// - C23 JNI bridge ABI struct sizes, fast-path event FIFO, and >4 KiB overflow buffer slab
+/// - File picker (`EV_FILE_PICKED`), biometrics, audio, and location wire codecs
+namespace os.android.tests
+
+priv layer MockWireBridge: os.android.Bridge {
+    fn is_attached() -> bool { true }
+
+    fn call(opcode: u32, req: [u8]) -> Vec<u8> fails { os.Error } {
+        if opcode == os.android.OP_KEYSTORE_GET {
+            let r = os.WireReader.new(req)
+            let alias = r.read_str()?
+            r.finish()?
+            if alias == "token" {
+                let bytes: Vec<u8> = [0x41u8, 0x42u8, 0x43u8]
+                os.android.encode_keystore_get_resp(.Some(bytes))?
+            } else {
+                os.android.encode_keystore_get_resp(.None)?
+            }
+        } else if opcode == os.android.OP_KEYSTORE_PUT {
+            Vec.new<u8>()
+        } else if opcode == os.android.OP_KEYSTORE_DELETE {
+            os.encode_bool_resp(true)
+        } else if opcode == os.android.OP_CLIPBOARD_GET {
+            os.android.encode_clipboard_get_resp(.Some("copied-via-wire"))?
+        } else if opcode == os.android.OP_CLIPBOARD_SET
+            || opcode == os.android.OP_CLIPBOARD_CLEAR
+            || opcode == os.android.OP_NOTIF_CREATE_CHANNEL
+            || opcode == os.android.OP_NOTIF_POST
+            || opcode == os.android.OP_NOTIF_CANCEL
+            || opcode == os.android.OP_NOTIF_CANCEL_ALL
+            || opcode == os.android.OP_SYS_HAPTIC
+            || opcode == os.android.OP_SYS_SHARE
+            || opcode == os.android.OP_SYS_OPEN_URL
+            || opcode == os.android.OP_AUDIO_ABANDON_FOCUS
+            || opcode == os.android.OP_AUDIO_SET_ROUTE
+            || opcode == os.android.OP_TELECOM_COMMAND
+            || opcode == os.android.OP_TELECOM_SET_MUTED
+            || opcode == os.android.OP_TELECOM_SET_AUDIO_ROUTE
+        {
+            Vec.new<u8>()
+        } else if opcode == os.android.OP_SYS_PICK_PHOTO {
+            os.android.encode_picked_photo(.Some(os.PickedPhoto {
+                uri: "content://picker/7",
+                mime_type: "image/webp",
+                display_name: "wire.webp",
+                bytes: [7u8, 8u8, 9u8],
+            }))?
+        } else if opcode == os.android.OP_SYS_PICK_FILE {
+            os.android.encode_picked_file(.Some(os.PickedFile {
+                uri: "content://com.android.providers.downloads/document/12",
+                mime_type: "application/pdf",
+                display_name: "notes.pdf",
+                size_bytes: 3u64,
+                bytes: [0x25u8, 0x50u8, 0x44u8],
+            }))?
+        } else if opcode == os.android.OP_SYS_CHECK_PERMISSION {
+            let w = os.WireWriter.with_capacity(1u64)
+            w.push_u8(os.PermissionStatus.Granted.to_tag())
+            w.into_vec()
+        } else if opcode == os.android.OP_SYS_REQUEST_PERMISSIONS {
+            let r = os.WireReader.new(req)
+            let code = r.read_i32()?
+            let n = r.read_u32_le()?.to_u64()
+            let grants: Vec<os.PermissionGrant> = Vec.with_capacity(n)
+            for _ in 0u64..n {
+                grants.push(os.PermissionGrant { permission: r.read_str()?, status: .Granted })
+            }
+            r.finish()?
+            os.android.encode_permission_batch(os.PermissionBatch { request_code: code, results: grants })?
+        } else if opcode == os.android.OP_BIO_AVAILABILITY {
+            let w = os.WireWriter.with_capacity(1u64)
+            w.push_u8(os.BiometricAvailability.Available.to_tag())
+            w.into_vec()
+        } else if opcode == os.android.OP_BIO_AUTHENTICATE {
+            os.android.encode_biometric_result(.Authenticated)?
+        } else if opcode == os.android.OP_CONTACTS_QUERY {
+            os.android.encode_contacts([
+                os.Contact {
+                    id: 1i64,
+                    lookup_key: "k1",
+                    display_name: "Alice Example",
+                    phone_numbers: ["+15550100"],
+                    photo_uri: .None,
+                    starred: true,
+                },
+            ])?
+        } else if opcode == os.android.OP_CONTACTS_CALL_LOG {
+            os.android.encode_call_log([])?
+        } else if opcode == os.android.OP_AUDIO_REQUEST_FOCUS {
+            let w = os.WireWriter.with_capacity(1u64)
+            w.push_u8(os.AudioFocusState.Granted.to_tag())
+            w.into_vec()
+        } else if opcode == os.android.OP_AUDIO_LIST_DEVICES {
+            os.android.encode_audio_devices([
+                os.AudioDevice {
+                    id: "dev-1",
+                    name: "Speaker",
+                    kind: .BuiltInSpeaker,
+                    is_output: true,
+                    is_input: false,
+                    is_active: true,
+                },
+                os.AudioDevice {
+                    id: "dev-2",
+                    name: "Headset",
+                    kind: .BluetoothSco,
+                    is_output: true,
+                    is_input: true,
+                    is_active: false,
+                },
+            ])?
+        } else if opcode == os.android.OP_AUDIO_ACTIVE_ROUTE {
+            os.android.encode_audio_route(.Speaker)
+        } else if opcode == os.android.OP_LOC_PERMISSION_STATE {
+            let w = os.WireWriter.with_capacity(1u64)
+            w.push_u8(os.LocationPermissionState.GrantedFine.to_tag())
+            w.into_vec()
+        } else if opcode == os.android.OP_LOC_CURRENT {
+            os.android.encode_location_fix(.Some(os.LocationFix {
+                latitude: 40.7128,
+                longitude: -74.0060,
+                accuracy_meters: 4.5,
+                altitude_meters: .Some(10.0),
+                timestamp_ms: 1_700_000_000_000i64,
+                provider: "gps",
+            }))?
+        } else if opcode == os.android.OP_TELECOM_GET_CALLS {
+            os.android.encode_calls_list([])?
+        } else if opcode == os.android.OP_TELECOM_GET_AUDIO_STATE {
+            os.android.encode_audio_state(os.CallAudioState {
+                muted: false,
+                active_route: .Speaker,
+                supported_routes_mask: os.AUDIO_ROUTE_DEFAULT_MASK,
+            })
+        } else if opcode == os.android.OP_TELECOM_IS_DEFAULT_DIALER
+            || opcode == os.android.OP_TELECOM_REQUEST_DEFAULT_DIALER
+        {
+            os.encode_bool_resp(true)
+        } else {
+            fail os.Error.Unavailable { reason: "unknown opcode" }
+        }
+    }
+
+    fn poll_raw_event() -> Option<os.android.RawHostEvent> fails { os.Error } {
+        .None
+    }
+}
+
+test "os.android.LiveServices round-trips all 9 OS services over binary wire codec" {
+    provide { MockWireBridge, os.android.LiveServices } {
+        assert os.android.Bridge.is_attached()
+
+        // Keystore
+        assert os.Keystore.get_str("token")? == .Some("ABC")
+        assert os.Keystore.get("missing")?.is_none()
+        os.Keystore.put_str("token", "XYZ")?
+        assert os.Keystore.delete("token")?
+
+        // Clipboard
+        assert os.Clipboard.get_text()? == .Some("copied-via-wire")
+        os.Clipboard.set_sensitive("999000", "OTP")?
+        os.Clipboard.clear()?
+
+        // Notifications
+        os.Notifications.create_channel(os.NotificationChannel { id: "ch", name: "Ch" })?
+        os.Notifications.post(os.NotificationRequest {
+            id: 1i32,
+            channel_id: "ch",
+            title: "Hi",
+            body: "Body",
+        })?
+        os.Notifications.cancel(1i32, "")?
+        os.Notifications.cancel_all()?
+
+        // System (including SAF pick_file)
+        os.System.haptic(.HeavyClick)?
+        os.System.share(os.SharePayload { text: "Hello" })?
+        os.System.open_url("https://example.com")?
+        let photo = os.System.pick_photo(os.PhotoPickOptions {})?
+        assert photo is .Some(p) && p.display_name == "wire.webp"
+        let file = os.System.pick_file(os.FilePickOptions { mime_types: ["application/pdf"] })?
+        assert file is .Some(f) && f.display_name == "notes.pdf" && f.size_bytes == 3u64
+        assert os.System.check_permission("android.permission.CAMERA")? == .Granted
+        let perms: [str; 1] = ["android.permission.CAMERA"]
+        let batch = os.System.request_permissions(77i32, perms)?
+        assert batch.request_code == 77i32 && batch.results.len() == 1u64
+
+        // Biometrics
+        assert os.Biometrics.availability(true)? == .Available
+        assert os.Biometrics.authenticate(os.BiometricPromptRequest { title: "Verify" })? == .Authenticated
+
+        // Contacts
+        let contacts = os.Contacts.query_contacts(os.ContactQuery {})?
+        assert contacts.len() == 1u64 && contacts[0].display_name == "Alice Example"
+        assert os.Contacts.query_call_log(os.CallLogQuery {})?.len() == 0u64
+
+        // Audio
+        assert os.Audio.request_focus(.GainTransient)? == .Granted
+        assert os.Audio.list_devices()?.len() == 2u64
+        assert os.Audio.active_route()? == .Speaker
+        os.Audio.set_route(.Bluetooth)?
+        os.Audio.abandon_focus()?
+
+        // Location
+        assert os.Location.permission_state()? == .GrantedFine
+        let fix = os.Location.current_location(.Fine)?
+        assert fix is .Some(loc) && loc.provider == "gps" && loc.latitude == 40.7128
+
+        // Telecom
+        assert os.Telecom.active_calls()?.len() == 0u64
+        os.Telecom.send_command("c1", .Answer)?
+        os.Telecom.set_muted(true)?
+        os.Telecom.set_audio_route(.Speaker)?
+        assert os.Telecom.audio_state()?.active_route == .Speaker
+        assert os.Telecom.is_default_dialer()?
+        assert os.Telecom.request_default_dialer()?
+    }
+}
+
+test "C23 JNI bridge matches Blood @repr(C) layout and handles fast-path + overflow events" {
+    provide { os.android.BridgeNative, os.android.Bridge.Native } {
+        let c_call_size: u32 = 0u32
+        let c_event_size: u32 = 0u32
+        os.android.BridgeNative.struct_sizes(mut c_call_size, mut c_event_size)
+        assert c_call_size.to_u64() == std.mem.size_of<os.android.NativeCallMeta>()
+        assert c_event_size.to_u64() == std.mem.size_of<os.android.NativeEventMeta>()
+        assert c_call_size == 16u32 && c_event_size == 16u32
+        assert os.android.BridgeNative.abi_version() == os.android.WIRE_VERSION
+        assert os.android.blood_abi_version() == os.android.WIRE_VERSION
+
+        assert !os.android.Bridge.is_attached()
+        assert (try { os.android.Bridge.call(os.android.OP_CLIPBOARD_GET, [])? }) is .Err(.NotAttached)
+
+        os.android.BridgeNative.clear_events()
+        assert os.android.poll_event()?.is_none()
+
+        // Fast-path notification tap
+        let tap = os.NotificationTap {
+            id: 12i32,
+            tag: "inbox",
+            action_id: "open",
+            deep_link: "app://example/item/12",
+        }
+        let tap_bytes = os.android.encode_notification_tap(tap)?
+        assert os.android.BridgeNative.push_event(os.android.EV_NOTIFICATION_TAP, tap_bytes.view_of()) == os.STATUS_OK
+
+        // Overflow (> 4 KiB) SAF picked file event
+        let big_doc: Vec<u8> = Vec.filled<u8>(12_288u64, 0x33u8)
+        big_doc[0] = 0x25u8
+        big_doc[12_287] = 0x0au8
+        let big_file = os.PickedFile {
+            uri: "content://docs/large",
+            mime_type: "application/pdf",
+            display_name: "large.pdf",
+            size_bytes: 12_288u64,
+            bytes: big_doc,
+        }
+        let file_bytes = os.android.encode_picked_file(.Some(big_file))?
+        assert file_bytes.len() > 4096u64
+        assert os.android.BridgeNative.push_event(os.android.EV_FILE_PICKED, file_bytes.view_of()) == os.STATUS_OK
+
+        let ev1 = os.android.poll_event()?
+        assert ev1 == .Some(.NotificationTap { tap })
+
+        let ev2 = os.android.poll_event()?
+        assert ev2 is .Some(.FilePicked { file: .Some(f) })
+            && f.display_name == "large.pdf"
+            && f.bytes.len() == 12_288u64
+            && f.bytes[0] == 0x25u8
+            && f.bytes[12_287] == 0x0au8
+
+        assert os.android.poll_event()?.is_none()
+    }
+}

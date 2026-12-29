@@ -1,0 +1,243 @@
+/// Portable OS contacts and call history queries (`Contacts`).
+namespace os
+
+/// A single contact aggregated with its phone numbers.
+@derive(Eq, Show)
+pub struct Contact {
+    pub id: i64
+    pub lookup_key: str
+    pub display_name: str
+    pub phone_numbers: Vec<str>
+    pub photo_uri: Option<str>
+    pub starred: bool
+}
+
+/// Filter parameters for `Contacts.query_contacts`.
+@derive(Eq, Show)
+pub struct ContactQuery {
+    /// Substring filter matched case-insensitively against display name or phone number.
+    pub search: str = ""
+    /// Maximum contacts to return (`0` uses host default of 250).
+    pub limit: u32 = 100u32
+    /// Restrict results to starred/favorite contacts.
+    pub starred_only: bool = false
+}
+
+/// Call history entry direction / disposition.
+@derive(Copy, Eq, Show)
+pub enum CallType {
+    Incoming,
+    Outgoing,
+    Missed,
+    Voicemail,
+    Rejected,
+    Blocked,
+    AnsweredExternally,
+    Unknown,
+}
+
+pub fn CallType.to_tag(kind: CallType) -> u8 {
+    match kind {
+        .Incoming => 1u8,
+        .Outgoing => 2u8,
+        .Missed => 3u8,
+        .Voicemail => 4u8,
+        .Rejected => 5u8,
+        .Blocked => 6u8,
+        .AnsweredExternally => 7u8,
+        .Unknown => 0u8,
+    }
+}
+
+pub fn CallType.from_tag(tag: u8) -> CallType {
+    if tag == 1u8 {
+        .Incoming
+    } else if tag == 2u8 {
+        .Outgoing
+    } else if tag == 3u8 {
+        .Missed
+    } else if tag == 4u8 {
+        .Voicemail
+    } else if tag == 5u8 {
+        .Rejected
+    } else if tag == 6u8 {
+        .Blocked
+    } else if tag == 7u8 {
+        .AnsweredExternally
+    } else {
+        .Unknown
+    }
+}
+
+/// A single call history record.
+@derive(Eq, Show)
+pub struct CallLogEntry {
+    pub id: i64
+    pub number: str
+    pub cached_name: Option<str>
+    pub call_type: CallType
+    pub timestamp_ms: i64
+    pub duration_secs: i64
+    pub is_new: bool
+}
+
+/// Filter parameters for `Contacts.query_call_log`.
+@derive(Copy, Eq, Show)
+pub struct CallLogQuery {
+    /// Maximum call log rows to return (`0` uses host default of 100).
+    pub limit: u32 = 50u32
+    /// Only return calls with `timestamp_ms >= since_ms` (`0` disables filter).
+    pub since_ms: i64 = 0i64
+    /// Restrict results to `CallType.Missed`.
+    pub missed_only: bool = false
+}
+
+/// Capability service for reading OS contacts and call history.
+pub service Contacts {
+    /// Queries OS contacts (`ContactsContract` on Android, `CNContactStore` on Apple).
+    fn query_contacts(query: ContactQuery) -> Vec<Contact> fails { Error };
+    /// Queries OS call history (`CallLog.Calls` on Android; returns `Unavailable` where OS restricts it).
+    fn query_call_log(query: CallLogQuery) -> Vec<CallLogEntry> fails { Error };
+}
+
+// ============================================================================
+// Offline in-memory test layer (`Contacts.Memory` + `ContactsControl`)
+// ============================================================================
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push_byte(std.text.ascii_lower(s.byte(i)))
+    }
+    try {
+        std.bytes.Bytes.into_str(move out)?
+    } catch {
+        std.Malformed { .. } => s.clone(),
+    }
+}
+
+priv fn contact_matches_search(c: Contact, needle_lower: str) -> bool {
+    if needle_lower.is_empty() {
+        return true
+    }
+    if ascii_lower_str(c.display_name).contains(needle_lower) {
+        return true
+    }
+    for phone in c.phone_numbers {
+        if ascii_lower_str(phone).contains(needle_lower) {
+            return true
+        }
+    }
+    false
+}
+
+priv struct MemContactsState {
+    contacts: Vec<Contact>
+    call_log: Vec<CallLogEntry>
+    forced_error: Option<Error>
+}
+
+priv fn empty_mem_contacts() -> MemContactsState {
+    MemContactsState {
+        contacts: Vec.new<Contact>(),
+        call_log: Vec.new<CallLogEntry>(),
+        forced_error: .None,
+    }
+}
+
+/// Test seeding and fault-injection control paired with `Contacts.Memory`.
+pub shareable service ContactsControl {
+    fn set_contacts(contacts: Vec<Contact>);
+    fn set_call_log(entries: Vec<CallLogEntry>);
+    fn set_error(err: Option<Error>);
+    fn clear();
+}
+
+/// Pure in-memory `Contacts` layer for deterministic offline unit tests.
+pub layer Contacts.Memory: Contacts, ContactsControl {
+    let state: std.sync.Shared<std.sync.Mutex<MemContactsState>> =
+        std.sync.Shared.new_mutex<MemContactsState>(empty_mem_contacts())
+
+    fn query_contacts(query: ContactQuery) -> Vec<Contact> fails { Error } {
+        validate_no_nul(query.search, "contact search")?
+        let needle = ascii_lower_str(query.search)
+        let cap: u64 = if query.limit == 0u32 { 250u64 } else { query.limit.to_u64() }
+        let result: Result<Vec<Contact>, Error> = .Ok(Vec.new<Contact>())
+        std.sync.Shared.with_mutex<MemContactsState, ()>(state, |mut st: MemContactsState| {
+            if st.forced_error is .Some(err) {
+                result = .Err(err.clone())
+                return
+            }
+            let matched: Vec<Contact> = Vec.new<Contact>()
+            for c in st.contacts {
+                if matched.len() >= cap {
+                    break
+                }
+                if query.starred_only && !c.starred {
+                    continue
+                }
+                if contact_matches_search(c, needle) {
+                    matched.push(c.clone())
+                }
+            }
+            result = .Ok(matched)
+        })
+        match move result {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn query_call_log(query: CallLogQuery) -> Vec<CallLogEntry> fails { Error } {
+        let cap: u64 = if query.limit == 0u32 { 100u64 } else { query.limit.to_u64() }
+        let result: Result<Vec<CallLogEntry>, Error> = .Ok(Vec.new<CallLogEntry>())
+        std.sync.Shared.with_mutex<MemContactsState, ()>(state, |mut st: MemContactsState| {
+            if st.forced_error is .Some(err) {
+                result = .Err(err.clone())
+                return
+            }
+            let matched: Vec<CallLogEntry> = Vec.new<CallLogEntry>()
+            for e in st.call_log {
+                if matched.len() >= cap {
+                    break
+                }
+                if query.missed_only && !(e.call_type is .Missed) {
+                    continue
+                }
+                if query.since_ms > 0i64 && e.timestamp_ms < query.since_ms {
+                    continue
+                }
+                matched.push(e.clone())
+            }
+            result = .Ok(matched)
+        })
+        match move result {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn set_contacts(contacts: Vec<Contact>) {
+        std.sync.Shared.with_mutex<MemContactsState, ()>(state, |mut st: MemContactsState| {
+            st.contacts = contacts.clone()
+        })
+    }
+
+    fn set_call_log(entries: Vec<CallLogEntry>) {
+        std.sync.Shared.with_mutex<MemContactsState, ()>(state, |mut st: MemContactsState| {
+            st.call_log = entries.clone()
+        })
+    }
+
+    fn set_error(err: Option<Error>) {
+        std.sync.Shared.with_mutex<MemContactsState, ()>(state, |mut st: MemContactsState| {
+            st.forced_error = err.clone()
+        })
+    }
+
+    fn clear() {
+        std.sync.Shared.with_mutex<MemContactsState, ()>(state, |mut st: MemContactsState| {
+            st = empty_mem_contacts()
+        })
+    }
+}

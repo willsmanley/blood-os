@@ -1,0 +1,203 @@
+/// Android InCallService / TelecomManager wire codecs and `TelecomLive` implementation of `os.Telecom`.
+namespace os.android
+
+pub const OP_TELECOM_GET_CALLS: u32 = 0x0601u32
+pub const OP_TELECOM_COMMAND: u32 = 0x0602u32
+pub const OP_TELECOM_SET_MUTED: u32 = 0x0603u32
+pub const OP_TELECOM_SET_AUDIO_ROUTE: u32 = 0x0604u32
+pub const OP_TELECOM_GET_AUDIO_STATE: u32 = 0x0605u32
+pub const OP_TELECOM_IS_DEFAULT_DIALER: u32 = 0x0606u32
+pub const OP_TELECOM_REQUEST_DEFAULT_DIALER: u32 = 0x0607u32
+
+priv fn write_call_info(mut w: os.WireWriter, info: os.CallInfo) fails { os.Error } {
+    w.push_str(info.call_id)?
+    w.push_str(info.handle)?
+    w.push_str(info.caller_display_name)?
+    w.push_u8(info.state.to_tag())
+    w.push_u8(info.direction.to_tag())
+    w.push_i64(info.connect_time_ms)
+    w.push_bool(info.is_conference)
+    let cap_bits: u8 = (if info.capabilities.can_hold { 1u8 } else { 0u8 })
+        | (if info.capabilities.can_mute { 2u8 } else { 0u8 })
+        | (if info.capabilities.can_merge { 4u8 } else { 0u8 })
+        | (if info.capabilities.can_swap { 8u8 } else { 0u8 })
+        | (if info.capabilities.can_separate { 16u8 } else { 0u8 })
+    w.push_u8(cap_bits)
+}
+
+priv fn read_call_info(mut r: os.WireReader) -> os.CallInfo fails { os.Error } {
+    let call_id = r.read_str()?
+    let handle = r.read_str()?
+    let caller_display_name = r.read_str()?
+    let state = os.CallState.from_tag(r.read_u8()?)
+    let direction = os.CallDirection.from_tag(r.read_u8()?)
+    let connect_time_ms = r.read_i64()?
+    let is_conference = r.read_bool()?
+    let cap_bits = r.read_u8()?
+    let capabilities = os.CallCapabilities {
+        can_hold: (cap_bits & 1u8) != 0u8,
+        can_mute: (cap_bits & 2u8) != 0u8,
+        can_merge: (cap_bits & 4u8) != 0u8,
+        can_swap: (cap_bits & 8u8) != 0u8,
+        can_separate: (cap_bits & 16u8) != 0u8,
+    }
+    os.CallInfo {
+        call_id,
+        handle,
+        caller_display_name,
+        state,
+        direction,
+        connect_time_ms,
+        is_conference,
+        capabilities,
+    }
+}
+
+pub fn encode_call_info(info: os.CallInfo) -> Vec<u8> fails { os.Error } {
+    let w = os.WireWriter.with_capacity(64u64)
+    write_call_info(mut w, info)?
+    w.into_vec()
+}
+
+pub fn decode_call_info(data: [u8]) -> os.CallInfo fails { os.Error } {
+    let r = os.WireReader.new(data)
+    let info = read_call_info(mut r)?
+    r.finish()?
+    info
+}
+
+pub fn encode_calls_list(calls: [os.CallInfo]) -> Vec<u8> fails { os.Error } {
+    let w = os.WireWriter.with_capacity(calls.len() * 64u64 + 4u64)
+    w.push_u32(calls.len().to_u32())
+    for c in calls {
+        write_call_info(mut w, c)?
+    }
+    w.into_vec()
+}
+
+pub fn decode_calls_list(data: [u8]) -> Vec<os.CallInfo> fails { os.Error } {
+    let r = os.WireReader.new(data)
+    let count = r.read_u32_le()?.to_u64()
+    if count > 256u64 {
+        fail os.Error.Decode { offset: r.pos(), detail: "call count out of bounds" }
+    }
+    let out: Vec<os.CallInfo> = Vec.with_capacity(count)
+    for _ in 0u64..count {
+        out.push(read_call_info(mut r)?)
+    }
+    r.finish()?
+    out
+}
+
+pub fn encode_call_command_req(call_id: str, command: os.CallCommand) -> Vec<u8> fails { os.Error } {
+    if call_id.is_empty() {
+        fail os.Error.InvalidArgument { detail: "call_id cannot be empty" }
+    }
+    os.validate_no_nul(call_id, "call_id")?
+    let (tag, tone): (u8, u8) = match command {
+        .Answer => (0u8, 0u8),
+        .Reject => (1u8, 0u8),
+        .Disconnect => (2u8, 0u8),
+        .Hold => (3u8, 0u8),
+        .Unhold => (4u8, 0u8),
+        .Merge => (5u8, 0u8),
+        .Swap => (6u8, 0u8),
+        .PlayDtmf { tone } => {
+            os.validate_dtmf_tone(tone)?
+            (7u8, tone)
+        },
+        .StopDtmf => (8u8, 0u8),
+    }
+    let w = os.WireWriter.with_capacity(call_id.len() + 6u64)
+    w.push_str(call_id)?
+    w.push_u8(tag)
+    w.push_u8(tone)
+    w.into_vec()
+}
+
+pub fn encode_audio_state(audio: os.CallAudioState) -> Vec<u8> {
+    let w = os.WireWriter.with_capacity(9u64)
+    w.push_bool(audio.muted)
+    w.push_u32(audio.active_route.to_mask())
+    w.push_u32(audio.supported_routes_mask)
+    w.into_vec()
+}
+
+pub fn decode_audio_state(data: [u8]) -> os.CallAudioState fails { os.Error } {
+    let r = os.WireReader.new(data)
+    let muted = r.read_bool()?
+    let active_route = os.AudioRoute.from_mask(r.read_u32_le()?)
+    let supported_routes_mask = r.read_u32_le()?
+    r.finish()?
+    os.CallAudioState { muted, active_route, supported_routes_mask }
+}
+
+pub fn encode_call_removed(call_id: str) -> Vec<u8> fails { os.Error } {
+    let w = os.WireWriter.with_capacity(call_id.len() + 4u64)
+    w.push_str(call_id)?
+    w.into_vec()
+}
+
+pub fn decode_call_removed(data: [u8]) -> str fails { os.Error } {
+    let r = os.WireReader.new(data)
+    let id = r.read_str()?
+    r.finish()?
+    id
+}
+
+/// Production `os.Telecom` layer backed by `Bridge` (`BloodInCallService.java`).
+pub layer TelecomLive: os.Telecom needs { Bridge } {
+    fn active_calls() -> Vec<os.CallInfo> fails { os.Error } {
+        let empty: [u8; 0] = []
+        let resp = Bridge.call(OP_TELECOM_GET_CALLS, empty)?
+        decode_calls_list(resp.view_of())?
+    }
+
+    fn send_command(call_id: str, command: os.CallCommand) fails { os.Error } {
+        let req = encode_call_command_req(call_id, command)?
+        let resp = Bridge.call(OP_TELECOM_COMMAND, req.view_of())?
+        if resp.len() != 0u64 {
+            fail os.Error.Decode { offset: 0u64, detail: "unexpected payload on telecom command" }
+        }
+    }
+
+    fn set_muted(muted: bool) fails { os.Error } {
+        let req = os.encode_bool_resp(muted)
+        let resp = Bridge.call(OP_TELECOM_SET_MUTED, req.view_of())?
+        if resp.len() != 0u64 {
+            fail os.Error.Decode { offset: 0u64, detail: "unexpected payload on set_muted" }
+        }
+    }
+
+    fn set_audio_route(route: os.AudioRoute) fails { os.Error } {
+        let mask = route.to_mask()
+        if mask == 0u32 {
+            fail os.Error.InvalidArgument { detail: "cannot switch to Unknown audio route" }
+        }
+        let w = os.WireWriter.with_capacity(4u64)
+        w.push_u32(mask)
+        let req = w.into_vec()
+        let resp = Bridge.call(OP_TELECOM_SET_AUDIO_ROUTE, req.view_of())?
+        if resp.len() != 0u64 {
+            fail os.Error.Decode { offset: 0u64, detail: "unexpected payload on set_audio_route" }
+        }
+    }
+
+    fn audio_state() -> os.CallAudioState fails { os.Error } {
+        let empty: [u8; 0] = []
+        let resp = Bridge.call(OP_TELECOM_GET_AUDIO_STATE, empty)?
+        decode_audio_state(resp.view_of())?
+    }
+
+    fn is_default_dialer() -> bool fails { os.Error } {
+        let empty: [u8; 0] = []
+        let resp = Bridge.call(OP_TELECOM_IS_DEFAULT_DIALER, empty)?
+        os.decode_bool_resp(resp.view_of())?
+    }
+
+    fn request_default_dialer() -> bool fails { os.Error } {
+        let empty: [u8; 0] = []
+        let resp = Bridge.call(OP_TELECOM_REQUEST_DEFAULT_DIALER, empty)?
+        os.decode_bool_resp(resp.view_of())?
+    }
+}

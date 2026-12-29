@@ -1,0 +1,116 @@
+/// iOS `UIPasteboard` implementation of `os.Clipboard` with `UIPasteboardOptionLocalOnly`
+/// for sensitive OTPs and secrets (preventing Handoff / Universal Clipboard sync).
+namespace os.ios
+
+/// Apple `UIPasteboardOptionLocalOnly` key name.
+pub const PASTEBOARD_OPTION_LOCAL_ONLY: str = "UIPasteboardOptionLocalOnly"
+
+/// `UIKit` `UIPasteboard` Objective-C bindings.
+pub extern service UiPasteboardObjc {
+    @objc_class("UIPasteboard") fn cls() -> objc.ObjcClass;
+    @objc("generalPasteboard") fn general(cls: objc.ObjcClass) -> Option<objc.Id<objc.AnyObj>>;
+    @objc("string") fn get_string(pb: objc.Id<objc.AnyObj>) -> Option<objc.Id<objc.AnyObj>>;
+    @objc("setString:") fn set_string(pb: objc.Id<objc.AnyObj>, text: objc.Id<objc.AnyObj>);
+    @objc("setItems:options:") fn set_items_options(
+        pb: objc.Id<objc.AnyObj>,
+        items: objc.Id<objc.AnyObj>,
+        options: objc.Id<objc.AnyObj>,
+    );
+}
+
+/// iOS `UIPasteboard` implementation of `os.Clipboard`.
+pub layer ClipboardLive: os.Clipboard needs {
+    UiPasteboardObjc,
+    os.apple.FoundationObjc,
+    objc.AutoreleasePool,
+} {
+    fn get_text() -> Option<str> fails { os.Error } {
+        objc.with_autorelease_pool(|| -> Option<str> {
+            let pb = match UiPasteboardObjc.general(UiPasteboardObjc.cls()) {
+                .Some(p) => move p,
+                .None => fail os.Error.Unavailable { reason: "UIPasteboard.generalPasteboard returned nil" },
+            }
+            defer objc.end_autoreleased(move pb)
+            let s_opt = UiPasteboardObjc.get_string(pb)
+            match move s_opt {
+                .None => .None,
+                .Some(ns) => {
+                    defer objc.end_autoreleased(move ns)
+                    os.apple.str_from_ns_string(ns)?
+                },
+            }
+        })
+    }
+
+    fn set_text(text: str, label: str, sensitive: bool) fails { os.Error } {
+        os.validate_no_nul(label, "clipboard label")?
+        os.validate_no_nul(text, "clipboard text")?
+        objc.with_autorelease_pool(|| -> () {
+            let pb = match UiPasteboardObjc.general(UiPasteboardObjc.cls()) {
+                .Some(p) => move p,
+                .None => fail os.Error.Unavailable { reason: "UIPasteboard.generalPasteboard returned nil" },
+            }
+            defer objc.end_autoreleased(move pb)
+            let ns_text = os.apple.ns_string_from_str(text)?
+            defer objc.end_autoreleased(move ns_text)
+
+            if sensitive {
+                let item = match os.apple.FoundationObjc.ns_mut_dict_new(os.apple.FoundationObjc.ns_mut_dict_cls()) {
+                    .Some(d) => move d,
+                    .None => fail os.Error.Host { code: -1i32, message: "NSMutableDictionary allocation failed" },
+                }
+                defer objc.end_autoreleased(move item)
+                let k_uti = os.apple.ns_string_from_str("public.utf8-plain-text")?
+                defer objc.end_autoreleased(move k_uti)
+                os.apple.FoundationObjc.ns_mut_dict_set(item, ns_text, k_uti)
+
+                let items = match os.apple.FoundationObjc.ns_mut_array_new(os.apple.FoundationObjc.ns_mut_array_cls()) {
+                    .Some(a) => move a,
+                    .None => fail os.Error.Host { code: -1i32, message: "NSMutableArray allocation failed" },
+                }
+                defer objc.end_autoreleased(move items)
+                os.apple.FoundationObjc.ns_mut_array_add(items, item)
+
+                let opts = match os.apple.FoundationObjc.ns_mut_dict_new(os.apple.FoundationObjc.ns_mut_dict_cls()) {
+                    .Some(d) => move d,
+                    .None => fail os.Error.Host { code: -1i32, message: "NSMutableDictionary allocation failed" },
+                }
+                defer objc.end_autoreleased(move opts)
+                let k_local = os.apple.ns_string_from_str(PASTEBOARD_OPTION_LOCAL_ONLY)?
+                defer objc.end_autoreleased(move k_local)
+                let v_yes = match os.apple.FoundationObjc.ns_number_bool(os.apple.FoundationObjc.ns_number_cls(), 1u8) {
+                    .Some(n) => move n,
+                    .None => fail os.Error.Host { code: -1i32, message: "NSNumber allocation failed" },
+                }
+                defer objc.end_autoreleased(move v_yes)
+                os.apple.FoundationObjc.ns_mut_dict_set(opts, v_yes, k_local)
+                UiPasteboardObjc.set_items_options(pb, items, opts)
+            } else {
+                UiPasteboardObjc.set_string(pb, ns_text)
+            }
+        })
+    }
+
+    fn clear() fails { os.Error } {
+        objc.with_autorelease_pool(|| -> () {
+            let pb = match UiPasteboardObjc.general(UiPasteboardObjc.cls()) {
+                .Some(p) => move p,
+                .None => fail os.Error.Unavailable { reason: "UIPasteboard.generalPasteboard returned nil" },
+            }
+            defer objc.end_autoreleased(move pb)
+            // Passing nil to `setString:` throws NSInvalidArgumentException on iOS;
+            // clearing requires setting an empty items array via `setItems:options:`.
+            let empty_items = match os.apple.FoundationObjc.ns_mut_array_new(os.apple.FoundationObjc.ns_mut_array_cls()) {
+                .Some(a) => move a,
+                .None => fail os.Error.Host { code: -1i32, message: "NSMutableArray allocation failed" },
+            }
+            defer objc.end_autoreleased(move empty_items)
+            let empty_opts = match os.apple.FoundationObjc.ns_mut_dict_new(os.apple.FoundationObjc.ns_mut_dict_cls()) {
+                .Some(d) => move d,
+                .None => fail os.Error.Host { code: -1i32, message: "NSMutableDictionary allocation failed" },
+            }
+            defer objc.end_autoreleased(move empty_opts)
+            UiPasteboardObjc.set_items_options(pb, empty_items, empty_opts)
+        })
+    }
+}

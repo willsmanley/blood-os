@@ -1,0 +1,45 @@
+/// Offline unit tests for `os.apple` (Darwin status mappings, identifier formatting,
+/// and policy selection; runs on Linux without requiring an Apple Xcode SDK).
+namespace os.apple.tests
+
+test "Apple Security OSStatus codes map to portable os.Error variants" {
+    assert os.apple.osstatus_to_error(os.apple.ERR_SEC_USER_CANCELED) == .Cancelled
+    assert os.apple.osstatus_to_error(os.apple.ERR_SEC_AUTH_FAILED) is .AuthFailed { .. }
+    assert os.apple.osstatus_to_error(os.apple.ERR_SEC_INTERACTION_NOT_ALLOWED) is .AuthFailed { .. }
+    assert os.apple.osstatus_to_error(os.apple.ERR_SEC_PARAM) is .InvalidArgument { .. }
+    assert os.apple.osstatus_to_error(os.apple.ERR_SEC_UNIMPLEMENTED) is .Unavailable { .. }
+    assert os.apple.osstatus_to_error(-99999i32) is .Host { code: -99999i32, .. }
+}
+
+test "LocalAuthentication policy and error mappings" {
+    assert os.apple.policy_for_request(false) == os.apple.LA_POLICY_BIOMETRICS
+    assert os.apple.policy_for_request(true) == os.apple.LA_POLICY_DEVICE_OWNER_AUTH
+
+    assert os.apple.la_error_to_availability(os.apple.LA_ERROR_BIOMETRY_NOT_AVAILABLE) == .NoHardware
+    assert os.apple.la_error_to_availability(os.apple.LA_ERROR_BIOMETRY_NOT_ENROLLED) == .NoneEnrolled
+    assert os.apple.la_error_to_availability(os.apple.LA_ERROR_PASSCODE_NOT_SET) == .NoneEnrolled
+    assert os.apple.la_error_to_availability(os.apple.LA_ERROR_BIOMETRY_LOCKOUT) == .HardwareUnavailable
+
+    assert os.apple.la_error_to_result(os.apple.LA_ERROR_USER_CANCEL) == .Cancelled
+    assert os.apple.la_error_to_result(os.apple.LA_ERROR_SYSTEM_CANCEL) == .Cancelled
+    assert os.apple.la_error_to_result(os.apple.LA_ERROR_BIOMETRY_LOCKOUT) == .Lockout
+    assert os.apple.la_error_to_result(os.apple.LA_ERROR_AUTH_FAILED) is .Failed { .. }
+}
+
+test "CoreLocation and Contacts authorization status mappings" {
+    assert os.apple.cl_auth_to_permission(os.apple.CL_AUTH_AUTHORIZED_ALWAYS, true) == .GrantedFine
+    assert os.apple.cl_auth_to_permission(os.apple.CL_AUTH_AUTHORIZED_WHEN_IN_USE, false) == .GrantedCoarse
+    assert os.apple.cl_auth_to_permission(os.apple.CL_AUTH_RESTRICTED, true) == .Restricted
+    assert os.apple.cl_auth_to_permission(os.apple.CL_AUTH_DENIED, true) == .Denied
+    assert os.apple.cl_auth_to_permission(os.apple.CL_AUTH_NOT_DETERMINED, true) == .Denied
+
+    assert os.apple.cn_auth_to_permission(os.apple.CN_AUTH_AUTHORIZED) == .Granted
+    assert os.apple.cn_auth_to_permission(os.apple.CN_AUTH_LIMITED) == .Granted
+    assert os.apple.cn_auth_to_permission(os.apple.CN_AUTH_RESTRICTED) == .PermanentlyDenied
+    assert os.apple.cn_auth_to_permission(os.apple.CN_AUTH_DENIED) == .Denied
+}
+
+test "UNUserNotificationCenter identifier formatting" {
+    assert os.apple.notification_identifier(7i32, "") == "blood-os:7"
+    assert os.apple.notification_identifier(7i32, "inbox") == "blood-os:inbox:7"
+}

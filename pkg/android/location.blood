@@ -1,0 +1,75 @@
+/// Android LocationManager wire codecs and `LocationLive` implementation of `os.Location`.
+namespace os.android
+
+pub const OP_LOC_PERMISSION_STATE: u32 = 0x0901u32
+pub const OP_LOC_CURRENT: u32 = 0x0902u32
+
+pub fn decode_location_permission_resp(data: [u8]) -> os.LocationPermissionState fails { os.Error } {
+    let r = os.WireReader.new(data)
+    let off = r.pos()
+    let st = os.LocationPermissionState.from_tag(r.read_u8()?, off)?
+    r.finish()?
+    st
+}
+
+pub fn encode_location_req(accuracy: os.LocationAccuracy) -> Vec<u8> {
+    let w = os.WireWriter.with_capacity(1u64)
+    w.push_u8(accuracy.to_tag())
+    w.into_vec()
+}
+
+pub fn encode_location_fix(fix: Option<os.LocationFix>) -> Vec<u8> fails { os.Error } {
+    let w = os.WireWriter.with_capacity(64u64)
+    match fix {
+        .None => w.push_bool(false),
+        .Some(loc) => {
+            w.push_bool(true)
+            w.push_f64(loc.latitude)
+            w.push_f64(loc.longitude)
+            w.push_f64(loc.accuracy_meters)
+            w.push_opt_f64(loc.altitude_meters)
+            w.push_i64(loc.timestamp_ms)
+            w.push_str(loc.provider)?
+        },
+    }
+    w.into_vec()
+}
+
+pub fn decode_location_fix(data: [u8]) -> Option<os.LocationFix> fails { os.Error } {
+    let r = os.WireReader.new(data)
+    let present = r.read_bool()?
+    if !present {
+        r.finish()?
+        return .None
+    }
+    let latitude = r.read_f64()?
+    let longitude = r.read_f64()?
+    let accuracy_meters = r.read_f64()?
+    let altitude_meters = r.read_opt_f64()?
+    let timestamp_ms = r.read_i64()?
+    let provider = r.read_str()?
+    r.finish()?
+    .Some(os.LocationFix {
+        latitude,
+        longitude,
+        accuracy_meters,
+        altitude_meters,
+        timestamp_ms,
+        provider,
+    })
+}
+
+/// Production `os.Location` layer backed by `Bridge` (`AndroidLocation.java`).
+pub layer LocationLive: os.Location needs { Bridge } {
+    fn permission_state() -> os.LocationPermissionState fails { os.Error } {
+        let empty: [u8; 0] = []
+        let resp = Bridge.call(OP_LOC_PERMISSION_STATE, empty)?
+        decode_location_permission_resp(resp.view_of())?
+    }
+
+    fn current_location(accuracy: os.LocationAccuracy) -> Option<os.LocationFix> fails { os.Error } {
+        let req = encode_location_req(accuracy)
+        let resp = Bridge.call(OP_LOC_CURRENT, req.view_of())?
+        decode_location_fix(resp.view_of())?
+    }
+}

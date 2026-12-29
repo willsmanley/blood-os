@@ -1,0 +1,440 @@
+/// Portable OS system interactions: haptics, share sheet, safe `open_url`,
+/// photo & file pickers, and runtime permission checks/requests.
+namespace os
+
+/// Standard tactile haptic feedback effects.
+@derive(Copy, Eq, Show)
+pub enum HapticEffect {
+    Click,
+    DoubleClick,
+    HeavyClick,
+    Tick,
+    Confirm,
+    Reject,
+    LongPress,
+}
+
+pub fn HapticEffect.to_tag(effect: HapticEffect) -> u8 {
+    match effect {
+        .Click => 0u8,
+        .DoubleClick => 1u8,
+        .HeavyClick => 2u8,
+        .Tick => 3u8,
+        .Confirm => 4u8,
+        .Reject => 5u8,
+        .LongPress => 6u8,
+    }
+}
+
+pub fn HapticEffect.from_tag(tag: u8, offset: u64) -> HapticEffect fails { Error } {
+    if tag == 0u8 {
+        .Click
+    } else if tag == 1u8 {
+        .DoubleClick
+    } else if tag == 2u8 {
+        .HeavyClick
+    } else if tag == 3u8 {
+        .Tick
+    } else if tag == 4u8 {
+        .Confirm
+    } else if tag == 5u8 {
+        .Reject
+    } else if tag == 6u8 {
+        .LongPress
+    } else {
+        fail Error.Decode { offset, detail: "unknown haptic effect tag" }
+    }
+}
+
+/// Payload for the OS share sheet.
+@derive(Eq, Show)
+pub struct SharePayload {
+    pub title: str = ""
+    pub text: str
+    pub mime_type: str = "text/plain"
+    pub subject: str = ""
+}
+
+/// Options controlling `System.pick_photo`.
+@derive(Copy, Eq, Show)
+pub struct PhotoPickOptions {
+    /// Maximum number of raw image bytes read into `PickedPhoto.bytes` (default 10 MiB).
+    pub max_bytes: u32 = 10_485_760u32
+    /// When `false`, returns metadata (`uri`, `mime_type`, `display_name`) with empty `bytes`.
+    pub include_bytes: bool = true
+}
+
+/// Result returned by a photo picker.
+@derive(Eq, Show)
+pub struct PickedPhoto {
+    pub uri: str
+    pub mime_type: str
+    pub display_name: str
+    pub bytes: Vec<u8>
+}
+
+/// Options controlling `System.pick_file`.
+@derive(Eq, Show)
+pub struct FilePickOptions {
+    /// Optional dialog title (used on desktop file portals / open panels).
+    pub title: str = ""
+    /// Allowed MIME types (empty defaults to `"*/*"`).
+    pub mime_types: Vec<str> = []
+    /// Maximum number of bytes read into `PickedFile.bytes` (default 10 MiB).
+    pub max_bytes: u32 = 10_485_760u32
+    /// When `false`, returns metadata (`uri`, `mime_type`, `display_name`, `size_bytes`) with empty `bytes`.
+    pub include_bytes: bool = true
+}
+
+/// Result returned by a general file/document picker (SAF, XDG FileChooser, NSOpenPanel, UIDocumentPicker).
+@derive(Eq, Show)
+pub struct PickedFile {
+    pub uri: str
+    pub mime_type: str
+    pub display_name: str
+    pub size_bytes: u64
+    pub bytes: Vec<u8>
+}
+
+/// Runtime permission state.
+@derive(Copy, Eq, Show)
+pub enum PermissionStatus {
+    Granted,
+    Denied,
+    PermanentlyDenied,
+}
+
+pub fn PermissionStatus.to_tag(status: PermissionStatus) -> u8 {
+    match status {
+        .Granted => 0u8,
+        .Denied => 1u8,
+        .PermanentlyDenied => 2u8,
+    }
+}
+
+pub fn PermissionStatus.from_tag(tag: u8, offset: u64) -> PermissionStatus fails { Error } {
+    if tag == 0u8 {
+        .Granted
+    } else if tag == 1u8 {
+        .Denied
+    } else if tag == 2u8 {
+        .PermanentlyDenied
+    } else {
+        fail Error.Decode { offset, detail: "unknown permission status tag" }
+    }
+}
+
+/// Outcome for a single requested runtime permission.
+@derive(Eq, Show)
+pub struct PermissionGrant {
+    pub permission: str
+    pub status: PermissionStatus
+}
+
+/// Outcome batch for `System.request_permissions`.
+@derive(Eq, Show)
+pub struct PermissionBatch {
+    pub request_code: i32
+    pub results: Vec<PermissionGrant>
+}
+
+/// Capability service for core OS UI/system actions.
+pub service System {
+    /// Performs tactile haptic feedback where hardware supports it.
+    fn haptic(effect: HapticEffect) fails { Error };
+    /// Launches the OS share sheet for `payload`.
+    fn share(payload: SharePayload) fails { Error };
+    /// Opens an external URL validated against the scheme allowlist (`http`, `https`, `mailto`, `tel`, `geo`, `sms`).
+    fn open_url(url: str) fails { Error };
+    /// Opens the OS photo picker; returns `.None` if cancelled or completed asynchronously.
+    fn pick_photo(options: PhotoPickOptions) -> Option<PickedPhoto> fails { Error };
+    /// Opens the OS file/document picker; returns `.None` if cancelled or completed asynchronously.
+    fn pick_file(options: FilePickOptions) -> Option<PickedFile> fails { Error };
+    /// Checks the current status of a single runtime permission.
+    fn check_permission(permission: str) -> PermissionStatus fails { Error };
+    /// Requests one or more runtime permissions with `request_code`.
+    fn request_permissions(request_code: i32, permissions: [str]) -> PermissionBatch fails { Error };
+}
+
+// ============================================================================
+// Offline in-memory test layer (`System.Memory` + `SystemControl`)
+// ============================================================================
+
+priv struct MemSystemState {
+    haptics: Vec<HapticEffect>
+    shares: Vec<SharePayload>
+    opened_urls: Vec<str>
+    next_photo: Option<PickedPhoto>
+    next_file: Option<PickedFile>
+    permissions: Map<str, PermissionStatus>
+    forced_error: Option<Error>
+}
+
+priv fn empty_mem_system() -> MemSystemState {
+    MemSystemState {
+        haptics: Vec.new<HapticEffect>(),
+        shares: Vec.new<SharePayload>(),
+        opened_urls: Vec.new<str>(),
+        next_photo: .None,
+        next_file: .None,
+        permissions: Map.new<str, PermissionStatus>(),
+        forced_error: .None,
+    }
+}
+
+/// Test inspection and seeding control paired with `System.Memory`.
+pub shareable service SystemControl {
+    fn haptics() -> Vec<HapticEffect>;
+    fn shares() -> Vec<SharePayload>;
+    fn opened_urls() -> Vec<str>;
+    fn set_next_photo(photo: Option<PickedPhoto>);
+    fn set_next_file(file: Option<PickedFile>);
+    fn set_permission(permission: str, status: PermissionStatus);
+    fn set_error(err: Option<Error>);
+    fn reset();
+}
+
+/// Pure in-memory `System` layer for deterministic offline unit tests.
+pub layer System.Memory: System, SystemControl {
+    let state: std.sync.Shared<std.sync.Mutex<MemSystemState>> =
+        std.sync.Shared.new_mutex<MemSystemState>(empty_mem_system())
+
+    fn haptic(effect: HapticEffect) fails { Error } {
+        let err_out: Option<Error> = .None
+        std.sync.Shared.with_mutex<MemSystemState, ()>(state, |mut st: MemSystemState| {
+            if st.forced_error is .Some(err) {
+                err_out = .Some(err.clone())
+                return
+            }
+            st.haptics.push(effect)
+        })
+        if err_out is .Some(e) {
+            fail e
+        }
+    }
+
+    fn share(payload: SharePayload) fails { Error } {
+        if payload.text.is_empty() {
+            fail Error.InvalidArgument { detail: "share payload text cannot be empty" }
+        }
+        if payload.mime_type.is_empty() {
+            fail Error.InvalidArgument { detail: "share payload mime_type cannot be empty" }
+        }
+        let err_out: Option<Error> = .None
+        std.sync.Shared.with_mutex<MemSystemState, ()>(state, |mut st: MemSystemState| {
+            if st.forced_error is .Some(err) {
+                err_out = .Some(err.clone())
+                return
+            }
+            st.shares.push(payload.clone())
+        })
+        if err_out is .Some(e) {
+            fail e
+        }
+    }
+
+    fn open_url(url: str) fails { Error } {
+        validate_open_url(url)?
+        let err_out: Option<Error> = .None
+        std.sync.Shared.with_mutex<MemSystemState, ()>(state, |mut st: MemSystemState| {
+            if st.forced_error is .Some(err) {
+                err_out = .Some(err.clone())
+                return
+            }
+            st.opened_urls.push(url.clone())
+        })
+        if err_out is .Some(e) {
+            fail e
+        }
+    }
+
+    fn pick_photo(options: PhotoPickOptions) -> Option<PickedPhoto> fails { Error } {
+        let result: Result<Option<PickedPhoto>, Error> = .Ok(.None)
+        std.sync.Shared.with_mutex<MemSystemState, ()>(state, |mut st: MemSystemState| {
+            if st.forced_error is .Some(err) {
+                result = .Err(err.clone())
+                return
+            }
+            match st.next_photo {
+                .None => {
+                    result = .Ok(.None)
+                },
+                .Some(p) => {
+                    let bytes: Vec<u8> = if options.include_bytes {
+                        let cap = std.num.min<u64>(p.bytes.len(), options.max_bytes.to_u64())
+                        let trimmed: Vec<u8> = Vec.with_capacity(cap)
+                        trimmed.push_bytes(p.bytes.view_of()[0u64..cap])
+                        trimmed
+                    } else {
+                        Vec.new<u8>()
+                    }
+                    let picked = PickedPhoto {
+                        uri: p.uri.clone(),
+                        mime_type: p.mime_type.clone(),
+                        display_name: p.display_name.clone(),
+                        bytes,
+                    }
+                    st.next_photo = .None
+                    result = .Ok(.Some(picked))
+                },
+            }
+        })
+        match move result {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn pick_file(options: FilePickOptions) -> Option<PickedFile> fails { Error } {
+        validate_no_nul(options.title, "file picker title")?
+        for mt in options.mime_types {
+            validate_no_nul(mt, "file picker mime_type")?
+        }
+        let result: Result<Option<PickedFile>, Error> = .Ok(.None)
+        std.sync.Shared.with_mutex<MemSystemState, ()>(state, |mut st: MemSystemState| {
+            if st.forced_error is .Some(err) {
+                result = .Err(err.clone())
+                return
+            }
+            match st.next_file {
+                .None => {
+                    result = .Ok(.None)
+                },
+                .Some(f) => {
+                    let bytes: Vec<u8> = if options.include_bytes {
+                        let cap = std.num.min<u64>(f.bytes.len(), options.max_bytes.to_u64())
+                        let trimmed: Vec<u8> = Vec.with_capacity(cap)
+                        trimmed.push_bytes(f.bytes.view_of()[0u64..cap])
+                        trimmed
+                    } else {
+                        Vec.new<u8>()
+                    }
+                    let picked = PickedFile {
+                        uri: f.uri.clone(),
+                        mime_type: f.mime_type.clone(),
+                        display_name: f.display_name.clone(),
+                        size_bytes: f.size_bytes,
+                        bytes,
+                    }
+                    st.next_file = .None
+                    result = .Ok(.Some(picked))
+                },
+            }
+        })
+        match move result {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn check_permission(permission: str) -> PermissionStatus fails { Error } {
+        if permission.is_empty() {
+            fail Error.InvalidArgument { detail: "permission name cannot be empty" }
+        }
+        validate_no_nul(permission, "permission")?
+        let result: Result<PermissionStatus, Error> = .Ok(.Denied)
+        std.sync.Shared.with_mutex<MemSystemState, ()>(state, |mut st: MemSystemState| {
+            if st.forced_error is .Some(err) {
+                result = .Err(err.clone())
+                return
+            }
+            result = .Ok(st.permissions.lookup(permission) ?? PermissionStatus.Denied)
+        })
+        match result {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn request_permissions(request_code: i32, permissions: [str]) -> PermissionBatch fails { Error } {
+        if permissions.len() == 0u64 {
+            fail Error.InvalidArgument { detail: "permissions list cannot be empty" }
+        }
+        for perm in permissions {
+            if perm.is_empty() {
+                fail Error.InvalidArgument { detail: "permission entry cannot be empty" }
+            }
+            validate_no_nul(perm, "permission")?
+        }
+        let result: Result<PermissionBatch, Error> = .Ok(PermissionBatch {
+            request_code,
+            results: Vec.new<PermissionGrant>(),
+        })
+        std.sync.Shared.with_mutex<MemSystemState, ()>(state, |mut st: MemSystemState| {
+            if st.forced_error is .Some(err) {
+                result = .Err(err.clone())
+                return
+            }
+            let grants: Vec<PermissionGrant> = Vec.with_capacity(permissions.len())
+            for perm in permissions {
+                let status = st.permissions.lookup(perm) ?? PermissionStatus.Denied
+                grants.push(PermissionGrant { permission: perm.clone(), status })
+            }
+            result = .Ok(PermissionBatch { request_code, results: grants })
+        })
+        match move result {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn haptics() -> Vec<HapticEffect> {
+        let out: Vec<HapticEffect> = Vec.new<HapticEffect>()
+        std.sync.Shared.with_mutex<MemSystemState, ()>(state, |mut st: MemSystemState| {
+            for h in st.haptics {
+                out.push(h)
+            }
+        })
+        out
+    }
+
+    fn shares() -> Vec<SharePayload> {
+        let out: Vec<SharePayload> = Vec.new<SharePayload>()
+        std.sync.Shared.with_mutex<MemSystemState, ()>(state, |mut st: MemSystemState| {
+            for s in st.shares {
+                out.push(s.clone())
+            }
+        })
+        out
+    }
+
+    fn opened_urls() -> Vec<str> {
+        let out: Vec<str> = Vec.new<str>()
+        std.sync.Shared.with_mutex<MemSystemState, ()>(state, |mut st: MemSystemState| {
+            for u in st.opened_urls {
+                out.push(u.clone())
+            }
+        })
+        out
+    }
+
+    fn set_next_photo(photo: Option<PickedPhoto>) {
+        std.sync.Shared.with_mutex<MemSystemState, ()>(state, |mut st: MemSystemState| {
+            st.next_photo = photo.clone()
+        })
+    }
+
+    fn set_next_file(file: Option<PickedFile>) {
+        std.sync.Shared.with_mutex<MemSystemState, ()>(state, |mut st: MemSystemState| {
+            st.next_file = file.clone()
+        })
+    }
+
+    fn set_permission(permission: str, status: PermissionStatus) {
+        std.sync.Shared.with_mutex<MemSystemState, ()>(state, |mut st: MemSystemState| {
+            st.permissions.insert(permission.clone(), status)
+        })
+    }
+
+    fn set_error(err: Option<Error>) {
+        std.sync.Shared.with_mutex<MemSystemState, ()>(state, |mut st: MemSystemState| {
+            st.forced_error = err.clone()
+        })
+    }
+
+    fn reset() {
+        std.sync.Shared.with_mutex<MemSystemState, ()>(state, |mut st: MemSystemState| {
+            st = empty_mem_system()
+        })
+    }
+}

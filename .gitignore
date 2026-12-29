@@ -1,0 +1,16 @@
+.blood/
+build/
+target/
+out/
+*.o
+*.so
+*.dylib
+*.dll
+*.a
+*.ll
+*.class
+*.jar
+*.apk
+*.aab
+*.dex
+.DS_Store

@@ -1,0 +1,81 @@
+/// Linux `org.freedesktop.Notifications` D-Bus implementation of `os.Notifications`.
+namespace os.linux
+
+pub const OP_NOTIF_CREATE_CHANNEL: u32 = 0x0301u32
+pub const OP_NOTIF_POST: u32 = 0x0302u32
+pub const OP_NOTIF_CANCEL: u32 = 0x0303u32
+pub const OP_NOTIF_CANCEL_ALL: u32 = 0x0304u32
+
+pub fn encode_notification_request(req: os.NotificationRequest) -> Vec<u8> fails { os.Error } {
+    if req.channel_id.is_empty() {
+        fail os.Error.InvalidArgument { detail: "notification channel_id cannot be empty" }
+    }
+    os.validate_no_nul(req.channel_id, "notification channel_id")?
+    os.validate_no_nul(req.tag, "notification tag")?
+    let w = os.WireWriter.with_capacity(128u64)
+    w.push_i32(req.id)
+    w.push_str(req.tag)?
+    w.push_str(req.channel_id)?
+    w.push_str(req.title)?
+    w.push_str(req.body)?
+    w.push_str(req.deep_link)?
+    w.push_str(req.group_key)?
+    w.push_bool(req.ongoing)
+    w.push_bool(req.auto_cancel)
+    w.push_u32(req.actions.len().to_u32())
+    for act in req.actions {
+        w.push_str(act.id)?
+        w.push_str(act.title)?
+        w.push_str(act.deep_link)?
+    }
+    w.into_vec()
+}
+
+pub fn encode_notification_cancel(id: i32, tag: str) -> Vec<u8> fails { os.Error } {
+    os.validate_no_nul(tag, "notification tag")?
+    let w = os.WireWriter.with_capacity(tag.len() + 8u64)
+    w.push_i32(id)
+    w.push_str(tag)?
+    w.into_vec()
+}
+
+/// Linux `os.Notifications` layer backed by `org.freedesktop.Notifications` over D-Bus.
+pub layer NotificationsLive: os.Notifications needs { Bridge } {
+    fn create_channel(channel: os.NotificationChannel) fails { os.Error } {
+        if channel.id.is_empty() {
+            fail os.Error.InvalidArgument { detail: "notification channel id cannot be empty" }
+        }
+        if channel.name.is_empty() {
+            fail os.Error.InvalidArgument { detail: "notification channel name cannot be empty" }
+        }
+        let empty: [u8; 0] = []
+        let resp = Bridge.call(OP_NOTIF_CREATE_CHANNEL, empty)?
+        if resp.len() != 0u64 {
+            fail os.Error.Decode { offset: 0u64, detail: "unexpected payload on create_channel" }
+        }
+    }
+
+    fn post(request: os.NotificationRequest) fails { os.Error } {
+        let req = encode_notification_request(request)?
+        let resp = Bridge.call(OP_NOTIF_POST, req.view_of())?
+        if resp.len() != 0u64 {
+            fail os.Error.Decode { offset: 0u64, detail: "unexpected payload on notification post" }
+        }
+    }
+
+    fn cancel(id: i32, tag: str) fails { os.Error } {
+        let req = encode_notification_cancel(id, tag)?
+        let resp = Bridge.call(OP_NOTIF_CANCEL, req.view_of())?
+        if resp.len() != 0u64 {
+            fail os.Error.Decode { offset: 0u64, detail: "unexpected payload on notification cancel" }
+        }
+    }
+
+    fn cancel_all() fails { os.Error } {
+        let empty: [u8; 0] = []
+        let resp = Bridge.call(OP_NOTIF_CANCEL_ALL, empty)?
+        if resp.len() != 0u64 {
+            fail os.Error.Decode { offset: 0u64, detail: "unexpected payload on cancel_all" }
+        }
+    }
+}

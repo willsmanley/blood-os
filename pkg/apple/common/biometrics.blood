@@ -1,0 +1,61 @@
+/// Apple `LocalAuthentication` (`LAContext` — Face ID / Touch ID) implementation of `os.Biometrics`
+/// shared across `os.ios` and `os.macos`.
+namespace os.apple
+
+/// `LocalAuthentication.framework` Objective-C bindings.
+pub extern service LocalAuthObjc {
+    @objc_class("LAContext") fn context_cls() -> objc.ObjcClass;
+    @objc("new") fn context_new(cls: objc.ObjcClass) -> objc.Retained<objc.AnyObj>;
+    @objc("canEvaluatePolicy:error:") fn can_evaluate(
+        ctx: objc.Id<objc.AnyObj>,
+        policy: i64,
+        err_out: Option<std.ffi.Ptr<u8>>,
+    ) -> u8;
+}
+
+/// Maps `allow_device_credential` to Apple's `LAPolicy` integer value.
+pub fn policy_for_request(allow_device_credential: bool) -> i64 {
+    if allow_device_credential {
+        LA_POLICY_DEVICE_OWNER_AUTH
+    } else {
+        LA_POLICY_BIOMETRICS
+    }
+}
+
+/// Apple `LAContext` implementation of `os.Biometrics`.
+pub layer BiometricsLive: os.Biometrics needs { LocalAuthObjc, objc.ObjcArc } {
+    fn availability(allow_device_credential: bool) -> os.BiometricAvailability fails { os.Error } {
+        let ctx = LocalAuthObjc.context_new(LocalAuthObjc.context_cls())
+        defer objc.release(move ctx)
+        let policy = policy_for_request(allow_device_credential)
+        let ok = objc.with_id(ctx, |cid| {
+            LocalAuthObjc.can_evaluate(cid, policy, .None) != 0u8
+        })
+        if ok {
+            .Available
+        } else {
+            .NoneEnrolled
+        }
+    }
+
+    fn authenticate(request: os.BiometricPromptRequest) -> os.BiometricResult fails { os.Error } {
+        if request.title.is_empty() {
+            fail os.Error.InvalidArgument { detail: "biometric prompt title cannot be empty" }
+        }
+        os.validate_no_nul(request.title, "biometric prompt title")?
+        os.validate_no_nul(request.negative_button_text, "biometric negative_button_text")?
+
+        let ctx = LocalAuthObjc.context_new(LocalAuthObjc.context_cls())
+        defer objc.release(move ctx)
+        let policy = policy_for_request(request.allow_device_credential)
+        let can_eval = objc.with_id(ctx, |cid| {
+            LocalAuthObjc.can_evaluate(cid, policy, .None) != 0u8
+        })
+        if !can_eval {
+            fail os.Error.Unavailable { reason: "LocalAuthentication policy cannot be evaluated on this device" }
+        }
+        fail os.Error.Unavailable {
+            reason: "interactive LAContext.evaluatePolicy reply dispatch requires macOS/iOS Xcode SDK runtime",
+        }
+    }
+}

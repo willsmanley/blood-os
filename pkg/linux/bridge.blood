@@ -1,0 +1,126 @@
+/// Linux desktop C23 D-Bus / portal / PipeWire bridge (`BridgeNative`, `Bridge`, `Bridge.Native`)
+/// and production bundles (`LiveDesktop`, `Live`).
+namespace os.linux
+
+/// Binary wire protocol version shared between Blood `os.linux` and `native/linux_os_shim.c`.
+pub const WIRE_VERSION: u32 = 1u32
+
+/// Exact `@repr(C)` mirror of `BloodLinuxOsCallMeta` in `native/linux_os_shim.h`.
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct NativeCallMeta {
+    pub status: i32 = 0i32
+    pub payload_len: u32 = 0u32
+    pub overflow_token: u64 = 0u64
+}
+
+/// Low-level C23 FFI service bound to `native/linux_os_shim.c`.
+pub shareable extern service BridgeNative {
+    fn has_session_bus() -> u8 = "blood_linux_os_has_session_bus";
+    fn invoke(opcode: u32, req: [u8], mut out: [u8], mut meta: NativeCallMeta) -> i32 = "blood_linux_os_invoke";
+    fn take_overflow(token: u64, mut out: [u8]) -> i32 = "blood_linux_os_take_overflow";
+    fn echo_payload(req: [u8], mut out: [u8], mut meta: NativeCallMeta) -> i32 = "blood_linux_os_echo_payload";
+    fn abi_version() -> u32 = "blood_linux_os_abi_version";
+    fn struct_sizes(mut call_meta_size: u32) = "blood_linux_os_struct_sizes";
+}
+
+/// Transport capability consumed by all `os.linux.*Live` layers.
+pub shareable service Bridge {
+    /// Returns `true` when a Linux D-Bus session bus is reachable.
+    fn has_session_bus() -> bool;
+    /// Dispatches a typed binary request for `opcode` and returns the decoded response payload.
+    fn call(opcode: u32, req: [u8]) -> Vec<u8> fails { os.Error };
+}
+
+priv fn take_payload(
+    fast_buf: [u8],
+    payload_len: u32,
+    overflow_token: u64,
+    rc: i32,
+) -> Vec<u8> needs { BridgeNative } fails { os.Error } {
+    let n = payload_len.to_u64()
+    if n == 0u64 {
+        return Vec.new<u8>()
+    }
+    if rc == os.STATUS_MORE_DATA {
+        if overflow_token == 0u64 || n > os.MAX_WIRE_FRAME_BYTES {
+            fail os.Error.Decode { offset: 0u64, detail: "invalid overflow response metadata" }
+        }
+        let full: Vec<u8> = Vec.filled<u8>(n, 0u8)
+        let take_rc = BridgeNative.take_overflow(overflow_token, mut full.view_of_mut())
+        if take_rc != os.STATUS_OK {
+            fail os.Error.Host { code: take_rc, message: "failed to copy Linux overflow buffer" }
+        }
+        return full
+    }
+    if n > fast_buf.len() {
+        fail os.Error.Decode { offset: 0u64, detail: "Linux bridge payload exceeded fast buffer" }
+    }
+    let out: Vec<u8> = Vec.with_capacity(n)
+    out.push_bytes(fast_buf[0u64..n])
+    out
+}
+
+/// Production `Bridge` layer talking directly to `native/linux_os_shim.c`.
+pub layer Bridge.Native: Bridge needs { BridgeNative } {
+    fn has_session_bus() -> bool {
+        BridgeNative.has_session_bus() != 0u8
+    }
+
+    fn call(opcode: u32, req: [u8]) -> Vec<u8> fails { os.Error } {
+        let fast_buf: [u8; 4096] = [0u8; 4096]
+        let meta = NativeCallMeta {}
+        let rc = BridgeNative.invoke(opcode, req, mut fast_buf, mut meta)
+        let payload = take_payload(fast_buf, meta.payload_len, meta.overflow_token, rc)?
+        if meta.status != os.STATUS_OK {
+            fail os.error_from_status(meta.status, payload.view_of())
+        }
+        payload
+    }
+}
+
+/// Round-trips an arbitrary byte slice through the C23 fast-path + overflow buffer slab.
+pub fn echo_through_native(data: [u8]) -> Vec<u8> needs { BridgeNative } fails { os.Error } {
+    let fast_buf: [u8; 4096] = [0u8; 4096]
+    let meta = NativeCallMeta {}
+    let rc = BridgeNative.echo_payload(data, mut fast_buf, mut meta)
+    let payload = take_payload(fast_buf, meta.payload_len, meta.overflow_token, rc)?
+    if meta.status != os.STATUS_OK {
+        fail os.error_from_status(meta.status, payload.view_of())
+    }
+    payload
+}
+
+/// Bundle of the 5 core Linux desktop `os` services (requires `Bridge` in scope).
+pub bundle LiveDesktopServices = {
+    KeystoreLive,
+    ClipboardLive,
+    NotificationsLive,
+    SystemLive,
+    AudioLive,
+}
+
+/// Full Linux desktop bundle wiring `Bridge.Native` and the 5 core desktop services.
+pub bundle LiveDesktop = {
+    Bridge.Native,
+    KeystoreLive,
+    ClipboardLive,
+    NotificationsLive,
+    SystemLive,
+    AudioLive,
+}
+
+/// Full 9-service Linux bundle wiring `Bridge.Native`, the 5 desktop services, and typed
+/// `Unavailable` layers for mobile-specific services (`Biometrics`, `Contacts`, `Location`, `Telecom`).
+pub bundle Live = {
+    Bridge.Native,
+    KeystoreLive,
+    ClipboardLive,
+    NotificationsLive,
+    SystemLive,
+    AudioLive,
+    BiometricsUnsupported,
+    ContactsUnsupported,
+    LocationUnsupported,
+    TelecomUnsupported,
+}

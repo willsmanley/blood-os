@@ -1,0 +1,90 @@
+/// macOS CoreAudio transport classification (`AudioLive`) and desktop `TelecomUnsupported` layer.
+namespace os.macos
+
+/// CoreAudio `kAudioDevicePropertyTransportType` fourCC constants.
+pub const COREAUDIO_TRANSPORT_BUILTIN: u32 = 0x626c_746eu32   // 'bltn'
+pub const COREAUDIO_TRANSPORT_USB: u32 = 0x7573_6220u32       // 'usb '
+pub const COREAUDIO_TRANSPORT_BLUETOOTH: u32 = 0x626c_7565u32 // 'blue'
+pub const COREAUDIO_TRANSPORT_BT_LE: u32 = 0x626c_6561u32     // 'blea'
+pub const COREAUDIO_TRANSPORT_HDMI: u32 = 0x6864_6d69u32      // 'hdmi'
+
+/// Maps a CoreAudio transport fourCC into portable `os.AudioDeviceKind`.
+pub fn coreaudio_transport_to_kind(transport: u32) -> os.AudioDeviceKind {
+    if transport == COREAUDIO_TRANSPORT_BUILTIN {
+        .BuiltInSpeaker
+    } else if transport == COREAUDIO_TRANSPORT_USB {
+        .UsbAudio
+    } else if transport == COREAUDIO_TRANSPORT_BLUETOOTH {
+        .BluetoothA2dp
+    } else if transport == COREAUDIO_TRANSPORT_BT_LE {
+        .BluetoothLe
+    } else if transport == COREAUDIO_TRANSPORT_HDMI {
+        .Hdmi
+    } else {
+        .Unknown
+    }
+}
+
+/// macOS `os.Audio` layer (CoreAudio device queries require macOS Xcode SDK runtime).
+pub layer AudioLive: os.Audio {
+    fn request_focus(_kind: os.AudioFocusKind) -> os.AudioFocusState fails { os.Error } {
+        // macOS mixes concurrent desktop audio streams without exclusive mobile focus.
+        .Granted
+    }
+
+    fn abandon_focus() fails { os.Error } {
+        // No-op on macOS desktop.
+    }
+
+    fn list_devices() -> Vec<os.AudioDevice> fails { os.Error } {
+        fail os.Error.Unavailable {
+            reason: "CoreAudio AudioObjectGetPropertyData device enumeration requires macOS Xcode SDK runtime",
+        }
+    }
+
+    fn active_route() -> os.AudioRoute fails { os.Error } {
+        fail os.Error.Unavailable {
+            reason: "CoreAudio default output device lookup requires macOS Xcode SDK runtime",
+        }
+    }
+
+    fn set_route(route: os.AudioRoute) fails { os.Error } {
+        if route.to_mask() == 0u32 {
+            fail os.Error.InvalidArgument { detail: "cannot switch to Unknown audio route" }
+        }
+        fail os.Error.Unavailable {
+            reason: "CoreAudio default output switching requires macOS Xcode SDK runtime",
+        }
+    }
+}
+
+/// macOS fallback for `os.Telecom` (macOS does not provide cellular InCallService).
+pub layer TelecomUnsupported: os.Telecom {
+    fn active_calls() -> Vec<os.CallInfo> fails { os.Error } {
+        fail os.Error.Unavailable { reason: "Telecom InCallService is not available on macOS" }
+    }
+
+    fn send_command(_call_id: str, _command: os.CallCommand) fails { os.Error } {
+        fail os.Error.Unavailable { reason: "Telecom InCallService is not available on macOS" }
+    }
+
+    fn set_muted(_muted: bool) fails { os.Error } {
+        fail os.Error.Unavailable { reason: "Telecom InCallService is not available on macOS" }
+    }
+
+    fn set_audio_route(_route: os.AudioRoute) fails { os.Error } {
+        fail os.Error.Unavailable { reason: "Telecom InCallService is not available on macOS" }
+    }
+
+    fn audio_state() -> os.CallAudioState fails { os.Error } {
+        fail os.Error.Unavailable { reason: "Telecom InCallService is not available on macOS" }
+    }
+
+    fn is_default_dialer() -> bool fails { os.Error } {
+        false
+    }
+
+    fn request_default_dialer() -> bool fails { os.Error } {
+        fail os.Error.Unavailable { reason: "default dialer role is not available on macOS" }
+    }
+}

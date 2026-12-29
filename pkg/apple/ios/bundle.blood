@@ -1,0 +1,25 @@
+/// Full iOS production bundle (`os.ios.Live`) wiring all 9 portable `os` services
+/// over `pkg/objc`, `os.apple`, `UIKit`, `AVFAudio`, and `CallKit`.
+namespace os.ios
+
+pub const IOS_ABI_VERSION: u8 = 1u8
+
+/// Exported ABI version symbol for verifying iOS/Darwin IR emission.
+@export("blood_os_ios_abi_version")
+pub fn abi_version() -> u8 {
+    IOS_ABI_VERSION
+}
+
+/// Full iOS bundle combining `os.apple` shared Darwin services with iOS-specific UIKit,
+/// `AVAudioSession`, and `CallKit` layers.
+pub bundle Live = {
+    os.apple.KeystoreLive,
+    ClipboardLive,
+    os.apple.NotificationsLive,
+    SystemLive,
+    os.apple.BiometricsLive,
+    os.apple.ContactsLive,
+    AudioLive,
+    os.apple.LocationLive,
+    TelecomLive,
+}

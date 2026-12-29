@@ -1,0 +1,71 @@
+/// `os.ios`: iOS implementation of all 9 portable `os` services built on Blood's `pkg/objc`
+/// and `os.apple` (`UIPasteboard`, `UIKit`, `AVAudioSession`, `CallKit`, plus shared Security
+/// Keychain, `UNUserNotificationCenter`, `LocalAuthentication`, `CNContactStore`, and `CoreLocation`).
+///
+/// Compile-checked on Linux; runtime verification and linking require macOS with the Xcode iOS SDK.
+Package {
+    name: "os.ios"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "os" }
+        Dep { name: "os.apple", allow_ffi: true }
+        Dep { name: "objc", source: .Blood, allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "blood_os_ios_abi_version",
+            "UIPasteboard",
+            "generalPasteboard",
+            "string",
+            "setString:",
+            "setItems:options:",
+            "UIApplication",
+            "sharedApplication",
+            "openURL:options:completionHandler:",
+            "UIImpactFeedbackGenerator",
+            "UINotificationFeedbackGenerator",
+            "UISelectionFeedbackGenerator",
+            "alloc",
+            "initWithStyle:",
+            "impactOccurred",
+            "notificationOccurred:",
+            "selectionChanged",
+            "new",
+            "AVAudioSession",
+            "sharedInstance",
+            "setActive:error:",
+            "overrideOutputAudioPort:error:",
+            "currentRoute",
+            "outputs",
+            "inputs",
+            "portType",
+            "portName",
+            "UID",
+            "CXCallObserver",
+            "calls",
+            "UUID",
+            "UUIDString",
+            "isOutgoing",
+            "isOnHold",
+            "hasConnected",
+            "hasEnded",
+            "CXCallController",
+            "requestTransaction:completion:",
+        ]
+        macos: Link {
+            frameworks: [
+                "Foundation",
+                "UIKit",
+                "AVFAudio",
+                "CallKit",
+                "Security",
+                "UserNotifications",
+                "LocalAuthentication",
+                "Contacts",
+                "CoreLocation",
+            ]
+        }
+    }
+}
